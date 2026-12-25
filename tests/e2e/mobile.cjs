@@ -70,7 +70,7 @@ module.exports = {
 
       await t.check('catalogue au doigt : chercher, toucher une taille, poser', async () => {
         await L.reset(page);
-        const tabSel = '.paneltabs button[data-pane="lib"]';
+        const tabSel = '#mobnav button[data-sheet="lib"]';
         const r = await reachable(page, tabSel);
         L.assert(r === 'ok', 'onglet Catalogue : ' + r);
         await page.tap(tabSel);
@@ -98,6 +98,8 @@ module.exports = {
         await tap(page, await L.sketchToScreen(page, [40, 20]));
         const e = await page.evaluate(() => app.editor.entities[0]);
         L.assert(e && e.type === 'rect' && Math.abs(Math.abs(e.w) - 80) < 6, 'rectangle au toucher : ' + JSON.stringify(e));
+        // les cotes se modifient avec l'outil Sélection (pendant un tracé elles ne captent pas les touchers)
+        await page.locator('#ribbon .rbtn', { has: page.locator('span', { hasText: /^Sélection$/ }) }).first().tap();
         const dim = page.locator('#skdims .skdim').first();
         await dim.tap();
         const inp = page.locator('#skdims input.skdim-in');

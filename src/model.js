@@ -76,6 +76,7 @@ export class Model {
       visible: o.visible !== false, parent: o.parent ?? null, role: o.role ?? null,
     };
     if (o.mirror) obj.mirror = true; // géométrie symétrique (copie miroir)
+    if (BASIC[obj.type]) for (const q of BASIC[obj.type].params) if (obj.params[q.k] == null && q.def != null) obj.params[q.k] = q.def; // paramètres complets (identiques après réouverture)
     this.objects.push(obj);
     return obj;
   }
