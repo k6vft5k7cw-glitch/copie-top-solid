@@ -439,6 +439,8 @@ export class SketchEditor {
   }
 
   onClick(ev) {
+    // écran tactile : pas de survol avant le toucher, le curseur est recalculé à la position du clic
+    if (this.tool !== 'select' && this.tool !== 'fillet' && this.tool !== 'chamfer') this.onMove(ev);
     const p = this.cursor.slice();
     if (this.tool === 'select') return this.pick(ev);
     if (this.tool === 'fillet' || this.tool === 'chamfer') return this.cornerOp(ev, this.tool);
