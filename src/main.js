@@ -1716,10 +1716,7 @@ class App {
     if (!src.length) return this.toast('Sélectionnez une pièce plane (esquisse, tôle, plaque, extrusion) à découper ou usiner', true);
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem('formacad.cam') || '{}'); } catch { /* rien */ }
-    const D = {
-      laser: { comp: 0.3, feed: 3000, on: 'M3', off: 'M5', pierce: 0.3, lead: 3 }, plasma: { comp: 1.6, feed: 2500, on: 'M3', off: 'M5', pierce: 0.6, lead: 5 },
-      oxy: { comp: 2, feed: 500, on: 'M3', off: 'M5', pierce: 15, lead: 8 }, mill: { comp: 6, feed: 800, spindle: 12000, plungeFeed: 200, safeZ: 5, stepDown: 1.5, drillMax: 0 },
-    };
+    const D = FAB.CAM_DEFAULTS;
     const o = { process, ...D[process], ...(saved[process] || {}) };
     const n = (v) => E('input', { type: 'text', inputmode: 'decimal', value: fmtIn(v), style: 'width:90px' });
     const Fl = (l, i, u = '') => E('div', { class: 'field' }, E('label', {}, l), i, E('span', { class: 'unit' }, u));
@@ -1728,7 +1725,7 @@ class App {
     const pick = E('select', {}, ...src.map((s, i) => E('option', { value: i }, this.model.displayName(s.o) + (s.thickness ? ` (ép. ${fmt(s.thickness)})` : ''))));
     const mill = process === 'mill';
     const f = {
-      comp: n(mill ? o.comp : o.comp), feed: n(o.feed), lead: n(o.lead ?? 0), pierce: n(o.pierce ?? 0), on: E('input', { type: 'text', value: o.on || 'M3', style: 'width:90px' }), off: E('input', { type: 'text', value: o.off || 'M5', style: 'width:90px' }),
+      comp: n(o.comp), feed: n(o.feed), zTravel: n(o.zTravel ?? 0), zCut: n(o.zCut ?? 0), lead: n(o.lead ?? 0), pierce: n(o.pierce ?? 0), on: E('input', { type: 'text', value: o.on || 'M3', style: 'width:90px' }), off: E('input', { type: 'text', value: o.off || 'M5', style: 'width:90px' }),
       spindle: n(o.spindle ?? 12000), plungeFeed: n(o.plungeFeed ?? 200), safeZ: n(o.safeZ ?? 5), stepDown: n(o.stepDown ?? 1.5), depth: n(src[0].thickness || 5), drillMax: n(o.drillMax ?? 0),
     };
     const prev = E('div', { class: 'cam-prev' }), stats = E('div', { class: 'info', style: 'margin:8px 0' });
@@ -1737,13 +1734,13 @@ class App {
       const v = (k) => evalNum(f[k].value) ?? 0;
       const opt = mill
         ? { process, comp: v('comp') / 2, feed: v('feed'), spindle: v('spindle'), plungeFeed: v('plungeFeed'), safeZ: v('safeZ'), stepDown: v('stepDown'), depth: v('depth'), drillMax: v('drillMax') }
-        : { process, comp: v('comp') / 2, feed: v('feed'), lead: v('lead'), pierce: v('pierce'), on: f.on.value.trim() || 'M3', off: f.off.value.trim() || 'M5' };
+        : { process, comp: v('comp') / 2, feed: v('feed'), lead: v('lead'), pierce: v('pierce'), zTravel: v('zTravel'), zCut: v('zCut'), on: f.on.value.trim() || 'M3', off: f.off.value.trim() || 'M5' };
       return opt;
     };
+    pick.addEventListener('change', () => { const t = src[+pick.value].thickness; if (mill && t) f.depth.value = fmtIn(t); });
     const update = () => {
       const s = src[+pick.value];
       const opt = read();
-      if (mill) f.depth.dataset.k = 'depth';
       const tp = FAB.toolpaths(s.entities, { comp: opt.comp, lead: opt.lead || 0, drillMax: opt.drillMax || 0 });
       result = FAB.gcode(tp, { ...opt, name: this.model.displayName(s.o) });
       try { const sv = JSON.parse(localStorage.getItem('formacad.cam') || '{}'); const { process: _p, ...rest } = opt; sv[process] = { ...rest, comp: opt.comp * 2 }; localStorage.setItem('formacad.cam', JSON.stringify(sv)); } catch { /* rien */ }
@@ -1755,26 +1752,28 @@ class App {
       const P = ([x, y]) => `${(x - x0 + m).toFixed(2)} ${(y1 - y + m).toFixed(2)}`;
       const path = (pts, closed) => 'M' + pts.map(P).join('L') + (closed ? 'Z' : '');
       let cur = [0, 0], rap = '';
-      for (const p of tp.paths) { const st = p.lead || p.pts[0]; rap += `M${P(cur)}L${P(st)}`; cur = p.pts[0]; }
+      // même ordre que le programme : perçages G81 d'abord (fraisage), puis contours
       for (const d of tp.drills) { rap += `M${P(cur)}L${P(d.c)}`; cur = d.c; }
+      for (const p of tp.paths) { const st = p.lead || p.pts[0]; rap += `M${P(cur)}L${P(st)}`; cur = p.pts[0]; }
       prev.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="100%" height="100%"><rect width="100%" height="100%" fill="#fff"/>
         ${loops.map((l) => `<path d="${path(l.pts, true)}" fill="${l.hole ? '#fff' : '#eef3f8'}" stroke="#9aa4ad" stroke-width="${sw}"/>`).join('')}
         <path d="${rap}" fill="none" stroke="#e53935" stroke-width="${sw * 0.8}" stroke-dasharray="${sw * 4} ${sw * 3}"/>
-        ${tp.paths.map((p, i) => `<path d="${(p.lead ? `M${P(p.lead)}L${P(p.pts[0])}` : '') + path(p.pts, true)}" fill="none" stroke="#1565c0" stroke-width="${sw * 1.4}"/><text x="${(p.pts[0][0] - x0 + m).toFixed(1)}" y="${(y1 - p.pts[0][1] + m).toFixed(1)}" font-size="${sw * 12}" fill="#1565c0">${i + 1}</text>`).join('')}
+        ${tp.paths.map((p, i) => `<path d="${(p.lead ? `M${P(p.lead)}L${P(p.pts[0])}` : '') + path(p.pts, true)}" fill="none" stroke="#1565c0" stroke-width="${sw * 1.4}"/>${p.lead ? `<circle cx="${(p.lead[0] - x0 + m).toFixed(2)}" cy="${(y1 - p.lead[1] + m).toFixed(2)}" r="${sw * 2.5}" fill="#e53935"/>` : ''}<text x="${(p.pts[0][0] - x0 + m).toFixed(1)}" y="${(y1 - p.pts[0][1] + m).toFixed(1)}" font-size="${sw * 12}" fill="#1565c0">${i + 1}</text>`).join('')}
         ${tp.drills.map((d) => `<circle cx="${(d.c[0] - x0 + m).toFixed(2)}" cy="${(y1 - d.c[1] + m).toFixed(2)}" r="${d.d / 2}" fill="none" stroke="#2e7d32" stroke-width="${sw * 1.4}"/>`).join('')}</svg>`;
       stats.innerHTML = '';
       stats.append(E('span', {}, 'Longueur de coupe'), E('b', {}, `${fmt(result.length / 1000, 2)} m`), E('span', {}, mill ? 'Contours × passes' : 'Amorçages'), E('b', {}, mill ? `${result.pierces} × ${result.passes}` : String(result.pierces)),
         E('span', {}, mill ? 'Perçages (G81)' : 'Rapides'), E('b', {}, mill ? String(result.drills) : `${fmt(result.rapid / 1000, 2)} m`), E('span', {}, 'Temps estimé'), E('b', {}, `${fmt(result.minutes, 1)} min`));
+      for (const w of [...result.warnings, ...(opt.feed > 0 ? [] : ['Avance nulle : renseignez la vitesse de coupe'])]) stats.append(E('span', { style: 'grid-column:1/-1;color:var(--danger, #c62828)' }, '⚠ ' + w));
     };
     for (const i of [pick, ...Object.values(f)]) { i.addEventListener('change', update); }
     const opts = mill
       ? [Fl('Ø de la fraise', f.comp, 'mm'), Fl('Profondeur totale', f.depth, 'mm'), Fl('Profondeur par passe', f.stepDown, 'mm'), Fl('Avance', f.feed, 'mm/min'), Fl('Avance de plongée', f.plungeFeed, 'mm/min'), Fl('Vitesse de broche', f.spindle, 'tr/min'), Fl('Z de sécurité', f.safeZ, 'mm'), Fl('Percer (G81) les trous ≤', f.drillMax, 'mm')]
-      : [Fl('Saignée (largeur de coupe)', f.comp, 'mm'), Fl('Vitesse de coupe', f.feed, 'mm/min'), Fl('Amorçage (lead-in)', f.lead, 'mm'), Fl('Temporisation de perçage', f.pierce, 's'), Fl('Code allumage', f.on), Fl('Code extinction', f.off)];
+      : [Fl('Saignée (largeur de coupe)', f.comp, 'mm'), Fl('Vitesse de coupe', f.feed, 'mm/min'), Fl('Amorçage (lead-in)', f.lead, 'mm'), Fl('Temporisation de perçage', f.pierce, 's'), Fl('Z de déplacement (0 = machine)', f.zTravel, 'mm'), Fl('Z de coupe', f.zCut, 'mm'), Fl('Code allumage', f.on), Fl('Code extinction', f.off)];
     this.modal(E('div', {},
       E('h2', { html: icon('cnc', 22) + 'Programme CN (G-code)' }),
       E('div', { class: 'cam-wrap' }, prev, E('div', { class: 'cam-opts' },
         Fl('Procédé', proc), Fl('Pièce', pick), E('h4', {}, 'Paramètres'), ...opts, stats,
-        E('div', { class: 'note' }, mill ? 'Contournage avec compensation du rayon d\'outil (extérieurs à l\'extérieur, trous à l\'intérieur). Vérifiez toujours en simulation avant usinage.' : 'Compensation de la demi-saignée intégrée, trous découpés avant le contour extérieur, amorçage dans la chute. Vérifiez toujours en simulation avant découpe.'),
+        E('div', { class: 'note' }, mill ? 'Contournage avec compensation du rayon d\'outil (extérieurs à l\'extérieur, trous à l\'intérieur). Vérifiez toujours en simulation avant usinage.' : 'Compensation de la demi-saignée intégrée, contours intérieurs découpés avant le contour extérieur, amorçage (point rouge) dans la chute, ordre au plus proche voisin. Z de déplacement > 0 : relevage de la tête entre les coupes. Vérifiez toujours en simulation avant découpe.'),
         E('button', { class: 'btn big primary', style: 'margin-top:10px', onclick: () => { if (result) { download(result.text, safeName(this.model.displayName(src[+pick.value].o)) + (mill ? '_fraisage' : '_' + process) + '.nc', 'text/plain'); this.toast('Programme G-code exporté (.nc)'); } }, html: icon('export', 16) + 'Télécharger le G-code (.nc)' }),
         E('button', { class: 'btn big', style: 'margin-top:6px', onclick: () => { if (result) { this.modal(E('div', {}, E('h2', {}, 'G-code'), E('pre', { style: 'max-height:70vh;overflow:auto;font-size:12px;background:var(--panel2);padding:10px;border-radius:8px' }, result.text.slice(0, 200000)), E('div', { class: 'actions' }, E('button', { class: 'btn', onclick: () => this.camDialog(process) }, 'Retour')))); } } }, 'Voir le code'),
         E('button', { class: 'btn big', style: 'margin-top:6px', onclick: () => this.closeModal() }, 'Fermer')))));
@@ -1835,15 +1834,16 @@ class App {
     const gcodeSheet = () => {
       if (!res?.sheets.length) return;
       const k = Math.max(0, Math.min(res.sheets.length - 1, (evalNum(which.value) || 1) - 1));
-      const tp = FAB.toolpaths(sheetEnts(k), { comp: 0.15, lead: 3 });
-      let cam = {};
-      try { cam = JSON.parse(localStorage.getItem('formacad.cam') || '{}').laser || {}; } catch { /* rien */ }
-      const g = FAB.gcode(FAB.toolpaths(sheetEnts(k), { comp: (cam.comp ?? 0.3) / 2, lead: cam.lead ?? 3 }), { process: 'laser', feed: cam.feed ?? 3000, on: cam.on || 'M3', off: cam.off || 'M5', pierce: cam.pierce ?? 0.3, name: `Tole ${k + 1}` });
-      void tp;
-      download(g.text, safeName(this.docName) + `_tole${k + 1}.nc`, 'text/plain');
-      this.toast(`G-code de la tôle ${k + 1} : ${fmt(g.length / 1000, 1)} m de coupe, ≈ ${fmt(g.minutes, 0)} min (réglages laser de « Programme CN »)`);
+      const pr = nproc.value;
+      let saved = {};
+      try { saved = JSON.parse(localStorage.getItem('formacad.cam') || '{}')[pr] || {}; } catch { /* rien */ }
+      const cam = { ...FAB.CAM_DEFAULTS[pr], ...saved };
+      const g = FAB.gcode(FAB.toolpaths(sheetEnts(k), { comp: cam.comp / 2, lead: cam.lead }), { ...cam, process: pr, name: `Tole ${k + 1}` });
+      download(g.text, safeName(this.docName) + `_tole${k + 1}_${pr}.nc`, 'text/plain');
+      this.toast(`G-code de la tôle ${k + 1} : ${fmt(g.length / 1000, 1)} m de coupe, ${g.pierces} amorçages, ≈ ${fmt(g.minutes, 0)} min (réglages de « Programme découpe »)${g.warnings.length ? ' – ' + g.warnings.join(' ; ') : ''}`, !!g.warnings.length);
     };
     const which = E('input', { type: 'text', value: '1', style: 'width:50px' });
+    const nproc = E('select', {}, ...[['laser', 'Laser'], ['plasma', 'Plasma'], ['oxy', 'Oxycoupage']].map(([k, l]) => E('option', { value: k }, l)));
     this.modal(E('div', {},
       E('h2', { html: icon('nest', 22) + 'Imbrication sur tôle' }),
       E('div', { class: 'cam-wrap' }, prev, E('div', { class: 'cam-opts' },
@@ -1855,7 +1855,7 @@ class App {
         stats,
         E('div', { class: 'note' }, 'Placement par rectangles englobants (rangement en bandes). Regroupez les pièces de même épaisseur et matière sur une même imbrication.'),
         E('button', { class: 'btn big primary', style: 'margin-top:10px', onclick: exportDxf, html: icon('export', 16) + 'Télécharger le DXF' }),
-        E('div', { class: 'field', style: 'margin-top:8px' }, E('label', {}, 'G-code laser de la tôle n°'), which, E('button', { class: 'btn', onclick: gcodeSheet }, '.nc')),
+        E('div', { class: 'field', style: 'margin-top:8px' }, E('label', {}, 'G-code de la tôle n°'), which, nproc, E('button', { class: 'btn', onclick: gcodeSheet }, '.nc')),
         E('button', { class: 'btn big', style: 'margin-top:6px', onclick: () => this.closeModal() }, 'Fermer')))));
     run();
   }
