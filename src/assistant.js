@@ -5,6 +5,7 @@ import { LIBRARY, familyById, partDefaults } from './library.js';
 import { SHEET, SHEET_DEFAULTS } from './sheet.js';
 import { MATERIALS } from './model.js';
 import { icon } from './icons.js';
+import { THREADS } from './calc.js';
 
 const E = (tag, props = {}, ...kids) => {
   const e = document.createElement(tag);
@@ -116,13 +117,20 @@ export class Assistant {
         execute: (i) => { const o = M.get(Number(i.id)); if (!o) throw new Error('objet introuvable'); log('🗑 ' + M.displayName(o)); M.remove(o.id); app.selection = []; done(null); return 'supprimé'; },
       },
       {
-        name: 'add_hole', description: 'Perce un solide. pos = centre du trou à la surface, dans le repère du solide ; rot optionnel (défaut : trou vertical vers -Z, depuis le dessus). kind = simple|lamage|fraisage.',
-        inputSchema: { type: 'object', properties: { target_id: { type: 'number' }, pos: { type: 'array', items: { type: 'number' } }, rot: { type: 'array', items: { type: 'number' } }, d: { type: 'number' }, through: { type: 'boolean' }, depth: { type: 'number' }, kind: { type: 'string' }, D2: { type: 'number' }, h2: { type: 'number' } }, required: ['target_id', 'pos', 'd'] },
+        name: 'add_hole', description: 'Perce un solide. pos = centre du trou à la surface, dans le repère du solide ; rot optionnel (défaut : trou vertical vers -Z, depuis le dessus). kind = simple|taraudage|lamage|fraisage ; pour taraudage, thread = filetage ISO gros pas (ex. "M8"), le Ø de perçage est alors pris automatiquement.',
+        inputSchema: { type: 'object', properties: { target_id: { type: 'number' }, pos: { type: 'array', items: { type: 'number' } }, rot: { type: 'array', items: { type: 'number' } }, d: { type: 'number' }, through: { type: 'boolean' }, depth: { type: 'number' }, kind: { type: 'string' }, thread: { type: 'string' }, D2: { type: 'number' }, h2: { type: 'number' } }, required: ['target_id', 'pos', 'd'] },
         execute: (i) => {
           const t = M.get(Number(i.target_id));
           if (!t || !M.isSolid(t)) throw new Error('solide cible introuvable');
           const p = { kind: ['lamage', 'fraisage'].includes(i.kind) ? i.kind : 'simple', d: Number(i.d), through: i.through !== false, depth: Number(i.depth) || 10, D2: Number(i.D2) || Number(i.d) * 1.7, h2: Number(i.h2) || Number(i.d) };
-          const o = M.add({ type: 'hole', name: `Perçage Ø${p.d}`, params: p, parent: t.id, role: 'cut', pos: num3(i.pos), rot: num3(i.rot) });
+          let name = `Perçage Ø${p.d}`;
+          if (i.kind === 'taraudage') {
+            const th = String(i.thread || '').toUpperCase().replace(/\s/g, '');
+            if (!THREADS[th]) throw new Error('filetage inconnu (ex. M8) ; disponibles : ' + Object.keys(THREADS).join(', '));
+            p.kind = 'taraudage'; p.thread = th; p.d = THREADS[th][1]; name = 'Taraudage ' + th;
+          }
+          if (!(p.d > 0)) throw new Error('diamètre invalide');
+          const o = M.add({ type: 'hole', name, params: p, parent: t.id, role: 'cut', pos: num3(i.pos), rot: num3(i.rot) });
           log(`🔩 Perçage Ø${p.d} dans ${M.displayName(t)}`);
           done(t);
           return { id: o.id };

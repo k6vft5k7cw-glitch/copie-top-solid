@@ -1,6 +1,6 @@
 // Fabrication : contours de découpe, compensation d'outil, G-code (laser / plasma / oxycoupage / fraisage), imbrication
 import ClipperLib from 'clipper-lib';
-import { findLoops, entityPolyline } from './sketch.js';
+import { findLoops, entityPolyline, loopInLoop } from './sketch.js';
 import { BASIC, roundRectPts, circlePts } from './shapes.js';
 
 const SC = 1000; // précision Clipper : µm
@@ -26,7 +26,7 @@ export function profileLoops(entities) {
   loops.sort((a, b) => b.a - a.a);
   for (let i = 0; i < loops.length; i++) {
     let d = 0;
-    for (let j = 0; j < i; j++) if (inside(loops[i].pts[0], loops[j].pts)) { d++; loops[i].parent = j; }
+    for (let j = 0; j < i; j++) if (loopInLoop(loops[i].pts, loops[j].pts)) { d++; loops[i].parent = j; }
     loops[i].depth = d;
   }
   return loops.map((l) => ({ pts: l.pts, hole: l.depth % 2 === 1, area: l.a, depth: l.depth, parent: l.parent }));
