@@ -100,6 +100,7 @@ class App {
     this.ai = new Assistant(this);
     this.setupUI();
     this.bindEvents();
+    this.setupMobile();
     this.commit(false);
     this.refresh();
     this.viewer.setView(new THREE.Vector3(1, -1.3, 0.9));
@@ -181,116 +182,101 @@ class App {
     });
     this.renderLibrary();
     this.renderRibbon();
-    this.setupMobile();
   }
 
-  // ================================================================ téléphone et tablette
+  // ---------------------------------------------------------------- téléphone : panneaux coulissants
+  isMobile() { return window.matchMedia('(max-width: 760px)').matches; }
+
+  setSheet(name) {
+    const b = document.body;
+    const cur = ['tree', 'lib', 'props'].find((n) => b.classList.contains('sheet-' + n));
+    b.classList.remove('sheet-tree', 'sheet-lib', 'sheet-props');
+    const next = name === cur || name === 'none' ? null : name;
+    if (next) b.classList.add('sheet-' + next);
+    if (next === 'tree' || next === 'lib') this.showPane(next, true);
+    document.querySelectorAll('#mobnav button').forEach((x) => x.classList.toggle('on', x.dataset.sheet === (next || 'none')));
+    setTimeout(() => this.viewer.resize(), 50);
+  }
+
   setupMobile() {
-    const root = document.documentElement;
-    const mq = matchMedia('(max-width: 900px), (max-height: 520px)');
-    const nav = E('nav', { id: 'mobnav', 'aria-label': 'Panneaux' });
-    const items = [['tree', 'list', 'Arbre'], ['lib', 'catalog', 'Catalogue'], ['props', 'layers', 'Réglages'], ['search', 'search', 'Chercher'], ['ai', 'sun', 'Assistant']];
-    for (const [id, ic, label] of items) {
-      nav.append(E('button', { 'data-sheet': id, title: { tree: 'Arbre de construction', lib: 'Catalogue de composants', props: 'Propriétés et cotes de la sélection', search: 'Rechercher une commande', ai: 'Assistant IA' }[id], html: icon(ic, 22) + `<span>${label}</span>`,
-        onclick: () => {
-          if (id === 'search') { this.setSheet(null); return this.openPalette(); }
-          if (id === 'ai') { this.setSheet(null); this.ai.toggle(); return this.updateMobNav(); }
-          if (this.ai.panel) this.ai.toggle();
-          this.setSheet(this.sheet === id ? null : id);
-        } }));
+    document.querySelectorAll('#mobnav button[data-sheet]').forEach((btn) => btn.addEventListener('click', () => { if (this.ai.panel) this.ai.toggle(); this.setSheet(btn.dataset.sheet); }));
+    $('#mobnav [data-cmd=search]')?.addEventListener('click', () => { this.setSheet('none'); this.openPalette(); });
+    $('#mobnav [data-cmd=ai]')?.addEventListener('click', () => { this.setSheet('none'); this.ai.toggle(); });
+    for (const id of ['#left', '#right']) {
+      $(id).prepend(E('button', { class: 'sheet-handle', onclick: () => this.setSheet('none') }, '▾ Fermer'));
     }
-    $('#app').append(nav);
-    // poignée + titre + fermer en tête des panneaux coulissants
-    for (const [sel, title] of [['#left', ''], ['#right', 'Réglages']]) {
-      const head = E('div', { class: 'sheethead' }, E('b', {}, title), E('button', { title: 'Fermer le panneau', html: icon('close', 18), onclick: () => this.setSheet(null) }));
-      $(sel).prepend(head);
-      let y0 = null;
-      head.addEventListener('pointerdown', (e) => { if (e.target.closest('button')) return; y0 = e.clientY; head.setPointerCapture?.(e.pointerId); });
-      head.addEventListener('pointermove', (e) => { if (y0 != null) $(sel).style.transform = `translateY(${Math.max(0, e.clientY - y0)}px)`; });
-      const end = (e) => { if (y0 == null) return; const dy = e.clientY - y0; y0 = null; $(sel).style.transform = ''; if (dy > 60) this.setSheet(null); };
-      head.addEventListener('pointerup', end);
-      head.addEventListener('pointercancel', end);
-    }
-    // une pièce choisie dans le catalogue se pose dans la vue : on libère l'écran
-    $('#pane-lib').addEventListener('click', (e) => { if (this.mobile && e.target.closest('.chip')) setTimeout(() => this.setSheet(null), 0); });
-    // bouton « Terminer » pour les modes qui se quittent avec Échap
-    const done = E('button', { id: 'mobdone', class: 'hidden', onclick: () => this.cancelMode(), html: icon('check', 18) + '<span>Terminer</span>' });
-    $('#viewport').append(done);
-    setInterval(() => {
-      const on = this.mobile && ['place', 'measure', 'align', 'weld', 'pickface'].includes(this.mode) && $('#modal').classList.contains('hidden');
-      if (on === done.classList.contains('hidden')) done.classList.toggle('hidden', !on);
-      if (this.mobile && !!this.ai.panel !== this._aiShown) this.updateMobNav();
-    }, 300);
-
-    // gestes au doigt sur la vue : appui long = menu contextuel, 2 doigts = pas de clic
+    // champ de saisie des cotes en esquisse (pas de clavier physique)
+    const inp = E('input', { type: 'text', inputmode: 'decimal', placeholder: 'Cote : 50, 80;40, x;y…' });
+    const ok = () => { const v = inp.value.trim(); if (!v || this.mode !== 'sketch') return; this.editor.applyTyped(v); this.editor.drawPreview(); inp.value = ''; };
+    inp.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') { e.preventDefault(); ok(); } });
+    $('#viewport').append(E('div', { id: 'skinput' }, inp, E('button', { class: 'btn primary', onclick: ok }, 'OK')));
+    // appui long = clic droit (menu contextuel)
     const cv = this.viewer.renderer.domElement;
-    const touches = new Set();
-    let lp = null;
-    const cancelLp = () => { if (lp) { clearTimeout(lp.t); lp = null; } };
+    let t = null, start = null;
     cv.addEventListener('pointerdown', (e) => {
-      if (e.pointerType === 'mouse') return;
-      if (!touches.size) this.multiTouch = false;
+      if (e.pointerType !== 'touch') return;
+      this.longPressed = false; // un appui long sans « clic » final ne doit pas avaler le toucher suivant
+      if (this.mode !== 'normal' || this.multiTouch) return;
+      start = { x: e.clientX, y: e.clientY };
+      clearTimeout(t);
+      t = setTimeout(() => {
+        this.longPressed = true;
+        // le navigateur peut envoyer un « clic » au lever du doigt : il ne doit pas activer l'entrée du menu située sous le doigt
+        let until = Infinity;
+        const block = (k) => { if (performance.now() < until && k.target.closest?.('.ctxmenu')) { k.stopPropagation(); k.preventDefault(); } };
+        window.addEventListener('click', block, true);
+        const lift = () => { if (until !== Infinity) return; until = performance.now() + 500; setTimeout(() => window.removeEventListener('click', block, true), 700); };
+        for (const ev of ['pointerup', 'pointercancel']) window.addEventListener(ev, lift, { once: true, capture: true });
+        setTimeout(lift, 8000);
+        this.contextMenu({ clientX: start.x, clientY: start.y });
+      }, 550);
+    });
+    const cancel = (e) => { if (start && e && e.type === 'pointermove' && Math.hypot(e.clientX - start.x, e.clientY - start.y) < 10) return; clearTimeout(t); };
+    cv.addEventListener('pointermove', cancel);
+    cv.addEventListener('pointerup', () => clearTimeout(t));
+    cv.addEventListener('pointercancel', () => clearTimeout(t));
+    // geste à 2 doigts (zoom, déplacement) : aucun clic ni appui long ne doit en sortir
+    const touches = new Set();
+    // si le 1er doigt a saisi le gizmo ou une poignée de cote, le 2e doigt annule ce déplacement (sinon le zoom déplace la pièce)
+    let grab = null;
+    cv.addEventListener('pointerdown', (e) => {
+      if (e.pointerType !== 'touch') return;
+      if (!touches.size) {
+        this.multiTouch = false;
+        const g = this.viewer.tc.object, o = g && this.model.get(g.userData.id);
+        grab = o ? { o, pos: o.pos.slice(), rot: o.rot.slice(), p: g.position.clone(), q: g.quaternion.clone() } : null;
+      }
       touches.add(e.pointerId);
-      cancelLp();
-      if (touches.size > 1) { this.multiTouch = true; return; }
-      lp = { x: e.clientX, y: e.clientY, t: setTimeout(() => {
-        const p = lp; lp = null;
-        if (!p || touches.size !== 1 || this.handleDrag || this.skDragging) return;
-        this.down = null;
-        const ev = { clientX: p.x, clientY: p.y, button: 2, shiftKey: false, ctrlKey: false, metaKey: false, preventDefault() {} };
-        if (['place', 'measure', 'pickface', 'align', 'weld'].includes(this.mode)) this.cancelMode();
-        else if (this.mode === 'normal') {
-          // le navigateur envoie un « clic » au lever du doigt : il ne doit pas déclencher l'entrée du menu placée sous le doigt
-          let until = Infinity;
-          const block = (k) => { if (performance.now() < until) { k.stopPropagation(); k.preventDefault(); } };
-          window.addEventListener('click', block, true);
-          const lift = () => { if (until !== Infinity) return; until = performance.now() + 500; setTimeout(() => window.removeEventListener('click', block, true), 700); };
-          for (const t of ['pointerup', 'pointercancel']) window.addEventListener(t, lift, { once: true, capture: true });
-          setTimeout(lift, 8000);
-          this.contextMenu(ev);
-          navigator.vibrate?.(12);
-        }
-      }, 550) };
+      if (touches.size < 2) return;
+      this.multiTouch = true;
+      clearTimeout(t);
+      const tc = this.viewer.tc;
+      if (tc.enabled) { tc.enabled = false; this._tcOff = true; } // le gizmo ignore le geste à 2 doigts
+      if (tc.dragging && grab && tc.object) {
+        grab.o.pos = grab.pos; grab.o.rot = grab.rot;
+        tc.object.position.copy(grab.p); tc.object.quaternion.copy(grab.q);
+        tc.dragging = false; tc.axis = null;
+        this.commit(); this.refresh();
+        this.viewer.controls.enabled = true;
+        this.updateXYZFields(grab.o);
+      }
+      if (this.handleDrag) {
+        const H = this.handleDrag;
+        H.obj.params = JSON.parse(H.before);
+        this.handleUp();
+        this.rebuildScene();
+      }
     }, { capture: true });
-    cv.addEventListener('pointermove', (e) => { if (lp && Math.hypot(e.clientX - lp.x, e.clientY - lp.y) > 10) cancelLp(); });
-    const up = (e) => { touches.delete(e.pointerId); cancelLp(); };
-    window.addEventListener('pointerup', up);
-    window.addEventListener('pointercancel', up);
-
-    const apply = () => {
-      this.mobile = mq.matches;
-      root.classList.toggle('mob', this.mobile);
-      if (!this.mobile) this.setSheet(null);
-      this.updateMobNav();
-    };
-    mq.addEventListener?.('change', apply);
-    apply();
+    for (const ev of ['pointerup', 'pointercancel']) window.addEventListener(ev, (e) => { touches.delete(e.pointerId); if (!touches.size && this._tcOff) { this._tcOff = false; this.viewer.tc.enabled = true; } });
   }
 
-  /** Ouvre un panneau coulissant sur téléphone : 'tree', 'lib', 'props' ou null pour tout fermer */
-  setSheet(name, fromPane = false) {
-    if (!this.mobile) { if (!fromPane && (name === 'tree' || name === 'lib')) this.showPane(name); return; }
-    this.sheet = name || null;
-    const left = name === 'tree' || name === 'lib';
-    $('#left').classList.toggle('open', left);
-    $('#right').classList.toggle('open', name === 'props');
-    if (left) { $('#left .sheethead b').textContent = name === 'lib' ? 'Catalogue' : 'Arbre de construction'; if (!fromPane) this.showPane(name); }
-    if (!name && document.activeElement?.closest?.('#left, #right')) document.activeElement.blur();
-    this.updateMobNav();
-  }
-
-  updateMobNav() {
-    this._aiShown = !!this.ai?.panel;
-    document.querySelectorAll('#mobnav button').forEach((b) => b.classList.toggle('on', b.dataset.sheet === 'ai' ? this._aiShown : b.dataset.sheet === this.sheet));
-  }
-
-  showPane(p) {
-    if (this.mobile && this.sheet !== p) this.setSheet(p, true);
+  showPane(p, fromSheet = false) {
+    if (!fromSheet && this.isMobile() && (p === 'lib' || p === 'tree')) { document.body.classList.remove('sheet-tree', 'sheet-props'); document.body.classList.add('sheet-' + p); }
     if (document.activeElement && document.activeElement.closest?.('.pane')) document.activeElement.blur();
     document.querySelectorAll('.paneltabs button').forEach((b) => b.classList.toggle('active', b.dataset.pane === p));
     $('#pane-tree').classList.toggle('hidden', p !== 'tree');
     $('#pane-lib').classList.toggle('hidden', p !== 'lib');
-    if (p === 'lib' && !this.mobile) setTimeout(() => $('#libsearch')?.focus(), 50);
+    if (p === 'lib') setTimeout(() => $('#libsearch')?.focus(), 50);
   }
 
   ribbonDef() {
@@ -484,9 +470,8 @@ class App {
       if (this.handleDrag) { this.handleUp(); this.down = null; return; }
       const d = this.down;
       this.down = null;
-      if (!d || (e.pointerType !== 'mouse' && this.multiTouch)) return;
-      if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > (e.pointerType === 'mouse' ? 5 : 10) || d.axis) return;
-      if (e.pointerType !== 'mouse' && d.b === 0) this.onMove(e); // au doigt : pas de survol, on place le curseur au point touché
+      if (!d || (e.pointerType === 'touch' && this.multiTouch)) return;
+      if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > (e.pointerType === 'touch' ? 10 : 5) || d.axis) return;
       if (d.b === 0) this.onClick(e);
       if (d.b === 2) {
         if (['place', 'measure', 'pickface', 'align', 'weld'].includes(this.mode)) this.cancelMode();
@@ -586,7 +571,8 @@ class App {
   }
 
   onClick(e) {
-    if (this.mode === 'sketch') return this.editor.onClick(e);
+    if (this.longPressed) { this.longPressed = false; return; }
+    if (this.mode === 'sketch') { this.editor.onMove(e); return this.editor.onClick(e); }
     if (this.mode === 'place') return this.placeClick(e);
     if (this.mode === 'measure') return this.measureClick(e);
     if (this.mode === 'align') return this.alignClick(e);
@@ -665,7 +651,10 @@ class App {
     this.renderRibbon();
     this.updateWelcome();
     $('#docname').textContent = this.docName;
-    if (this.mode === 'normal') this.setHint(this.selection.length ? 'Glissez les flèches pour déplacer • Double-clic sur une esquisse pour la modifier • Suppr pour effacer' : 'Clic gauche : sélectionner • Glisser : tourner • Clic droit / molette : déplacer • Molette : zoom');
+    if (this.mode === 'normal') {
+      if (this.isMobile()) this.setHint(this.selection.length ? 'Touchez les cotes pour les modifier • ⚙️ Propriétés pour tout régler • Appui long : menu' : 'Toucher : sélectionner • 1 doigt : tourner • 2 doigts : zoomer / déplacer • Appui long : menu');
+      else this.setHint(this.selection.length ? 'Glissez les flèches pour déplacer • Double-clic sur une esquisse pour la modifier • Suppr pour effacer' : 'Clic gauche : sélectionner • Glisser : tourner • Clic droit / molette : déplacer • Molette : zoom');
+    }
     if (fk) { const n = document.querySelector(`[data-k="${fk}"]`); if (n) { n.focus(); n.select?.(); } }
   }
 
@@ -1298,6 +1287,7 @@ class App {
   }
 
   startPlace(spec, opts = {}) {
+    if (this.isMobile()) this.setSheet('none');
     if (this.mode === 'sketch') this.exitSketch();
     if (this.mode !== 'normal') this.cancelMode();
     let geom;
@@ -1539,20 +1529,9 @@ class App {
     }
     const banner = $('#sketchbanner');
     banner.innerHTML = '';
-    // au doigt, pas de clavier physique : un champ pour taper les cotes (longueur, rayon, « 50;30 »…)
-    const val = E('input', { class: 'mobonly', type: 'text', enterkeyhint: 'done', placeholder: 'Cote…', 'aria-label': 'Saisir une cote puis Entrée', autocomplete: 'off' });
-    val.addEventListener('keydown', (k) => {
-      if (k.key !== 'Enter') return;
-      k.preventDefault();
-      const t = val.value.trim();
-      val.value = '';
-      if (!t || !this.editor) return val.blur();
-      this.editor.typed = '';
-      this.editor.applyTyped(t);
-      this.editor.drawPreview();
-    });
-    banner.append(E('span', {}, '✏️ Mode esquisse : ' + this.model.displayName(o)), val, E('button', { onclick: () => this.exitSketch() }, 'Terminer ✓'));
+    banner.append(E('span', {}, '✏️ Mode esquisse : ' + this.model.displayName(o)), E('button', { onclick: () => this.exitSketch() }, 'Terminer ✓'));
     banner.classList.remove('hidden');
+    document.body.classList.add('sketching');
     this.editor.setTool(o.params.entities.length ? 'select' : 'line');
     this.refresh();
     this.renderSketchDims();
@@ -1567,6 +1546,7 @@ class App {
     this.viewer.setNavMode('normal');
     this.viewer.setOrtho(this.prevOrtho);
     $('#sketchbanner').classList.add('hidden');
+    document.body.classList.remove('sketching');
     $('#cursorLabel').classList.add('hidden');
     $('#skdims')?.remove();
     const empty = !o.params.entities.length;
@@ -2187,8 +2167,16 @@ class App {
     }
     document.body.append(m);
     const r = m.getBoundingClientRect();
-    m.style.left = Math.max(8, Math.min(e.clientX, innerWidth - r.width - 8)) + 'px';
-    m.style.top = Math.max(8, Math.min(e.clientY, innerHeight - r.height - 8)) + 'px';
+    if (this.isMobile()) {
+      // au doigt : menu centré en bas, insensible un instant (le doigt qui se lève ne doit rien déclencher)
+      m.style.left = Math.max(8, (innerWidth - r.width) / 2) + 'px';
+      m.style.top = Math.max(8, innerHeight - r.height - 90) + 'px';
+      m.style.pointerEvents = 'none';
+      setTimeout(() => { m.style.pointerEvents = ''; }, 450);
+    } else {
+      m.style.left = Math.max(8, Math.min(e.clientX, innerWidth - r.width - 8)) + 'px';
+      m.style.top = Math.max(8, Math.min(e.clientY, innerHeight - r.height - 8)) + 'px';
+    }
     this.menu = m;
     setTimeout(() => window.addEventListener('pointerdown', this._closer = (ev) => { if (!m.contains(ev.target)) this.closeMenu(); }), 0);
   }
@@ -2224,7 +2212,7 @@ class App {
       cmds.push({ label: 'Congé / chanfrein', group: 'Créer › Arêtes', ic: 'filletc', kw: 'arrondi rayon arete', fn: () => {
         const o = this.selObjs()[0];
         const sk = o?.type === 'sketch' ? o : o?.params?.sketch && this.model.get(o.params.sketch);
-        if (o && (o.type === 'box' || o.type === 'extrude')) { this.setSheet('props'); this.toast(o.type === 'box' ? 'Réglez « Congé des arêtes » dans les propriétés' : 'Réglez « Arêtes haut / bas » dans les propriétés'); }
+        if (o && (o.type === 'box' || o.type === 'extrude')) { if (this.isMobile() && !document.body.classList.contains('sheet-props')) this.setSheet('props'); this.toast(o.type === 'box' ? 'Réglez « Congé des arêtes » dans les propriétés' : 'Réglez « Arêtes haut / bas » dans les propriétés'); }
         else if (sk) { this.enterSketch(sk); this.editor.setTool('fillet'); }
         else this.toast('Congé : dans une esquisse (outil Congé, touche G), ou propriété « Congé des arêtes » d\'un bloc / « Arêtes haut / bas » d\'une extrusion');
       } });

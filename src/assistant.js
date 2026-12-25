@@ -9,6 +9,26 @@ import { ENTITY_FIELDS } from './sketch.js';
 
 const finite = (v) => typeof v === 'number' && Number.isFinite(v);
 const pt2 = (p) => Array.isArray(p) && p.length >= 2 && finite(+p[0]) && finite(+p[1]);
+/** Vérifie les paramètres numériques d'un volume ou d'une tôle d'après leur définition (nombre, minimum, cote non nulle) */
+function checkParams(defs, params) {
+  for (const d of defs || []) {
+    if (d.options || d.text || typeof d.def !== 'number' || params[d.k] == null) continue;
+    const v = Number(String(params[d.k]).replace(',', '.'));
+    if (!Number.isFinite(v)) throw new Error(`${d.k} (${d.label}) doit être un nombre`);
+    if ((d.min != null && v < d.min) || (d.def > 0 && d.min != null && d.min >= 0 && v <= 0)) throw new Error(`${d.k} (${d.label}) doit être supérieur à ${d.def > 0 ? 0 : d.min}`);
+    if (d.max != null && v > d.max) throw new Error(`${d.k} (${d.label}) doit être au plus ${d.max}`);
+    params[d.k] = v;
+  }
+  return params;
+}
+/** Une géométrie vide ou avec des coordonnées NaN signale des paramètres incohérents */
+function checkGeom(g) {
+  const a = g?.attributes?.position?.array;
+  if (!a || !a.length) throw new Error('paramètres incohérents : volume vide');
+  for (let k = 0; k < a.length; k += 97) if (!Number.isFinite(a[k])) throw new Error('paramètres incohérents (géométrie invalide)');
+}
+const paramDefs = (o) => (BASIC[o.type] ? BASIC[o.type].params : o.type === 'sheet' ? SHEET[o.params.kind]?.params : null);
+
 /** Vérifie et normalise les entités 2D envoyées par l'IA (évite une esquisse corrompue) */
 function checkEntities(list) {
   if (!Array.isArray(list) || !list.length) throw new Error('entities doit être une liste non vide d\'entités 2D');
@@ -59,6 +79,7 @@ Le logiciel couvre aussi l'atelier : G-code de découpe (laser, plasma, oxycoupa
 Commence par get_project si tu as besoin de connaître le projet. Ne supprime rien sans demande explicite.`;
 }
 
+const touchUI = () => window.matchMedia?.('(pointer: coarse)').matches;
 const KEY_STORE = 'formacad.apikey';
 const getKey = () => { try { return localStorage.getItem(KEY_STORE) || ''; } catch { return ''; } };
 const setKey = (k) => { try { if (k) localStorage.setItem(KEY_STORE, k); else localStorage.removeItem(KEY_STORE); } catch { /* stockage indisponible */ } };
@@ -107,7 +128,8 @@ export class Assistant {
             params = { ...partDefaults(fam, params.size), ...params };
           } else throw new Error('type inconnu : ' + type);
           const o = M.add({ type, params, pos: num3(i.pos), rot: num3(i.rot), material: MATERIALS[i.material] ? i.material : (type === 'part' && familyById(params.family)?.cat === 'Profilés aluminium' ? 'Aluminium' : 'Acier'), name: i.name ? String(i.name) : '' });
-          M.baseGeometry(o); // valide (lève une erreur si paramètres incohérents)
+          checkParams(paramDefs(o), o.params);
+          checkGeom(M.baseGeometry(o)); // valide (lève une erreur si paramètres incohérents)
           log('➕ ' + M.displayName(o));
           done(o);
           return summary(o);
@@ -125,7 +147,7 @@ export class Assistant {
           if (i.material && MATERIALS[i.material]) { o.material = i.material; o.color = null; }
           if (i.name != null) o.name = String(i.name);
           if (typeof i.visible === 'boolean') o.visible = i.visible;
-          if (o.type !== 'mesh' && o.type !== 'sketch') M.baseGeometry(o); // paramètres incohérents : erreur, modification annulée
+          if (o.type !== 'mesh' && o.type !== 'sketch') { checkParams(paramDefs(o), o.params); checkGeom(M.baseGeometry(o)); } // paramètres incohérents : erreur, modification annulée
           log('✏️ ' + M.displayName(o));
           done(o);
           return summary(o);
@@ -241,8 +263,9 @@ export class Assistant {
         E('button', { class: 'btn primary', onclick: () => { const k = inp.value.trim(); if (!/^sk-ant-/.test(k)) { this.app.toast('Clé invalide : elle commence par « sk-ant- »', true); return; } setKey(k); box.remove(); this.addMsg('ai', '✅ Clé enregistrée. Je suis prêt : décrivez ce que vous voulez concevoir.'); } }, 'Enregistrer')),
       getKey() ? E('button', { class: 'btn', style: 'margin-top:6px', onclick: () => { setKey(''); inp.value = ''; this.app.toast('Clé supprimée de cet ordinateur'); } }, 'Supprimer la clé enregistrée') : null);
     this.msgs.append(box);
-    this.msgs.scrollTop = 1e9;
-    setTimeout(() => inp.focus(), 50);
+    // on montre le début de l'encadré (lien claude.ai) ; pas de clavier qui surgit sur téléphone
+    this.msgs.scrollTop = box.offsetTop - this.msgs.offsetTop - 6;
+    if (!touchUI()) setTimeout(() => inp.focus(), 50);
   }
 
   // ------------------------------------------------------------ interface
@@ -288,7 +311,7 @@ export class Assistant {
     };
     send.onclick = go;
     ta.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); go(); } });
-    setTimeout(() => ta.focus(), 50);
+    if (!touchUI()) setTimeout(() => ta.focus(), 50);
     p.querySelector('.ai-head').insertBefore(E('button', { class: 'btn', title: 'Clé API Anthropic (version téléchargée)', onclick: () => this.keyBox(), html: '🔑' }), p.querySelector('.ai-head').lastChild);
     this.ready.then((s) => { if (!s && !getKey()) this.keyBox(); });
   }

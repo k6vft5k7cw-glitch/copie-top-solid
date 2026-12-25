@@ -361,7 +361,7 @@ export class SketchEditor {
     const o = P[P.length - 1];
     const dirTo = () => {
       const dx = this.cursor[0] - o[0], dy = this.cursor[1] - o[1];
-      const l = Math.hypot(dx, dy) || 1;
+      const l = Math.hypot(dx, dy); // au doigt, le curseur est souvent sur le point : direction par défaut +X
       return l < 1e-9 ? [1, 0] : [dx / l, dy / l];
     };
     if (t === 'line') {
