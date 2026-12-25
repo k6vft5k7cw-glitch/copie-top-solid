@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import './style.css';
 import { Viewer } from './viewer.js';
 import { Model, MATERIALS, ROLE_LABEL, TYPE_LABEL } from './model.js';
-import { BASIC, HOLE_PRESETS, DEG } from './shapes.js';
+import { BASIC, HOLE_PRESETS, DEG, basicParams } from './shapes.js';
 import { LIBRARY, CATEGORIES, familyById, partDefaults, partLabel, ONLINE_CATALOGS } from './library.js';
 import { SketchEditor, sketchObject3D, findLoops, sketchShapes, ENTITY_FIELDS, ENTITY_NAMES } from './sketch.js';
 import * as EX from './exporters.js';
@@ -13,6 +13,10 @@ import { HOLES, SHAFTS, COMMON_FITS, fit, deviation, bend, THREADS, CUT_MATERIAL
 import * as FAB from './fab.js';
 import { icon, TYPE_ICON, FAMILY_ICON } from './icons.js';
 import { Assistant } from './assistant.js';
+
+const HOLE_KINDS = [['simple', 'Trou simple'], ['taraudage', 'Taraudage (trou taraudé)'], ['lamage', 'Lamage (vis CHC)'], ['fraisage', 'Fraisage (vis FHC)']];
+/** Filetage ISO dont le foret de taraudage est le plus proche du Ø donné */
+const tapFor = (d) => Object.keys(THREADS).reduce((a, k) => (Math.abs(THREADS[k][1] - d) < Math.abs(THREADS[a][1] - d) ? k : a), 'M6');
 
 // ------------------------------------------------------------------ utilitaires DOM
 const $ = (s, r = document) => r.querySelector(s);
@@ -290,6 +294,7 @@ class App {
           { label: 'Dupliquer', ic: 'duplicate', fn: need(hasSel, 'Sélectionnez un objet', () => this.duplicate()), title: 'Ctrl+D' },
           { label: 'Répétition linéaire', ic: 'patlin', fn: need(hasSel, 'Sélectionnez un objet', () => this.patternDialog('lin')) },
           { label: 'Répétition circulaire', ic: 'patcirc', fn: need(hasSel, 'Sélectionnez un objet', () => this.patternDialog('circ')) },
+          { label: 'Symétrie', ic: 'mirror', fn: need(hasSel, 'Sélectionnez un objet', () => this.mirrorDialog()), title: 'Copie miroir par rapport à un plan' },
         ] },
         { g: 'Booléens (sélectionnez 2 objets ou plus)', b: [
           { label: 'Soustraire', ic: 'subtract', fn: () => this.booleanSel('cut'), title: 'Enlève les objets suivants du premier sélectionné' },
@@ -796,8 +801,14 @@ class App {
     if (BASIC[o.type]) {
       for (const d of BASIC[o.type].params) {
         if (d.options) ps.append(this.selField(d.label, o.params[d.k] ?? d.def, d.options, (v) => set(() => { o.params[d.k] = v; }), 'p.' + d.k));
-        else ps.append(this.numField(d.label, o.params[d.k] ?? d.def, (v) => set(() => { o.params[d.k] = Math.max(d.min ?? -Infinity, v); }), d.unit, 'p.' + d.k));
+        else ps.append(this.numField(d.label, o.params[d.k] ?? d.def, (v) => {
+          const bad = this.basicParamError(o, d, v);
+          if (bad) { this.toast(bad, true); return this.renderProps(); }
+          set(() => { o.params[d.k] = v; });
+        }, d.unit, 'p.' + d.k));
       }
+      const warn = BASIC[o.type].warn?.(basicParams(o.type, o.params));
+      if (warn) ps.append(E('div', { class: 'errbox' }, warn));
     } else if (o.type === 'part') {
       const fam = familyById(o.params.family);
       ps.append(E('div', { class: 'note', style: 'margin-bottom:8px' }, fam.name));
@@ -833,14 +844,20 @@ class App {
       ps.append(this.numField('Angle', o.params.angle, (v) => set(() => { o.params.angle = Math.min(360, Math.max(1, v)); }), '°', 'p.angle'));
       ps.append(this.sketchLink(o));
     } else if (o.type === 'hole') {
-      ps.append(this.selField('Type', o.params.kind, ['simple', 'lamage', 'fraisage'], (v) => set(() => { o.params.kind = v; }), 'p.kind'));
-      ps.append(this.numField('Diamètre', o.params.d, (v) => set(() => { o.params.d = Math.max(0.1, v); }), 'mm', 'p.d'));
+      ps.append(this.selField('Type', o.params.kind, HOLE_KINDS.map(([v, l]) => ({ v, l })), (v) => set(() => {
+        o.params.kind = v;
+        if (v === 'taraudage') { o.params.thread = o.params.thread && THREADS[o.params.thread] ? o.params.thread : tapFor(o.params.d); o.params.d = THREADS[o.params.thread][1]; if (/^Perçage/.test(o.name)) o.name = 'Taraudage ' + o.params.thread; }
+        if ((v === 'lamage' || v === 'fraisage') && !(o.params.D2 > o.params.d)) { o.params.D2 = Math.round(o.params.d * 1.8 * 10) / 10; if (!(o.params.h2 > 0)) o.params.h2 = Math.round(o.params.d * 0.9 * 10) / 10; }
+      }), 'p.kind'));
+      if (o.params.kind === 'taraudage') ps.append(this.selField('Filetage', o.params.thread, Object.keys(THREADS).map((k) => ({ v: k, l: `${k} × ${fmtIn(THREADS[k][0])} (foret Ø${fmtIn(THREADS[k][1])})` })), (v) => set(() => { o.params.thread = v; o.params.d = THREADS[v][1]; if (/^(Perçage|Taraudage)/.test(o.name)) o.name = 'Taraudage ' + v; }), 'p.thread'));
+      ps.append(this.numField(o.params.kind === 'taraudage' ? 'Ø de perçage' : 'Diamètre', o.params.d, (v) => { if (v < 0.1) return this.toast('Diamètre trop petit (minimum 0,1 mm)', true) || this.renderProps(); set(() => { o.params.d = v; }); }, 'mm', 'p.d'));
       const th = E('input', { type: 'checkbox', checked: o.params.through, onchange: () => set(() => { o.params.through = th.checked; }) });
       ps.append(E('div', { class: 'field' }, E('label', {}, 'Débouchant'), th, E('span', { class: 'unit' })));
-      if (!o.params.through) ps.append(this.numField('Profondeur', o.params.depth, (v) => set(() => { o.params.depth = Math.max(0.1, v); }), 'mm', 'p.depth'));
-      if (o.params.kind !== 'simple') {
-        ps.append(this.numField(o.params.kind === 'lamage' ? 'Ø lamage' : 'Ø fraisure', o.params.D2, (v) => set(() => { o.params.D2 = v; }), 'mm', 'p.D2'));
-        if (o.params.kind === 'lamage') ps.append(this.numField('Profondeur lamage', o.params.h2, (v) => set(() => { o.params.h2 = v; }), 'mm', 'p.h2'));
+      if (!o.params.through) ps.append(this.numField('Profondeur', o.params.depth, (v) => { if (v < 0.1) return this.toast('Profondeur trop petite (minimum 0,1 mm)', true) || this.renderProps(); set(() => { o.params.depth = v; }); }, 'mm', 'p.depth'));
+      if (o.params.kind === 'lamage' || o.params.kind === 'fraisage') {
+        ps.append(this.numField(o.params.kind === 'lamage' ? 'Ø lamage' : 'Ø fraisure', o.params.D2, (v) => { if (!(v > o.params.d)) return this.toast(`Le Ø de ${o.params.kind} doit être plus grand que le Ø du trou (${fmtIn(o.params.d)} mm)`, true) || this.renderProps(); set(() => { o.params.D2 = v; }); }, 'mm', 'p.D2'));
+        if (o.params.kind === 'lamage') ps.append(this.numField('Profondeur lamage', o.params.h2, (v) => { if (v < 0.1) return this.toast('Profondeur de lamage trop petite (minimum 0,1 mm)', true) || this.renderProps(); set(() => { o.params.h2 = v; }); }, 'mm', 'p.h2'));
+        if (!(o.params.D2 > o.params.d)) ps.append(E('div', { class: 'errbox' }, `Ø de ${o.params.kind} plus petit que le trou : il est ignoré.`));
       }
     } else if (o.type === 'mesh') {
       const b = this.model.blobs.get(o.params.blob);
@@ -893,12 +910,15 @@ class App {
             const g = f.geom.clone().applyMatrix4(this.model.worldMatrix(o));
             g.computeBoundingBox();
             const sz = g.boundingBox.getSize(new THREE.Vector3());
-            const vol = Model.volume(f.geom);
-            const mass = (vol / 1000) * (MATERIALS[o.material]?.density || 1);
+            const vol = this.model.objectVolume(o);
+            const rho = MATERIALS[o.material]?.density || 1;
+            const mass = (vol / 1000) * rho;
+            const cg = Model.massProps(g).center;
             info.append(E('div', { class: 'info' },
               E('span', {}, 'Encombrement'), E('b', {}, `${fmt(sz.x, 1)} × ${fmt(sz.y, 1)} × ${fmt(sz.z, 1)} mm`),
               E('span', {}, 'Volume'), E('b', {}, `${fmt(vol / 1000, 2)} cm³`),
-              E('span', {}, 'Masse'), E('b', {}, mass >= 1000 ? `${fmt(mass / 1000, 3)} kg` : `${fmt(mass, 1)} g`)));
+              E('span', {}, 'Masse'), E('b', { title: `Masse volumique : ${fmtIn(rho * 1000)} kg/m³` }, mass >= 1000 ? `${fmt(mass / 1000, 3)} kg` : `${fmt(mass, 1)} g`),
+              ...(cg ? [E('span', {}, 'Centre de gravité'), E('b', {}, `${fmt(cg.x, 1)} ; ${fmt(cg.y, 1)} ; ${fmt(cg.z, 1)}`)] : [])));
           }
         } catch { /* géométrie invalide */ }
       }
@@ -911,6 +931,19 @@ class App {
       E('button', { class: 'btn', onclick: () => this.patternDialog('lin'), html: icon('patlin', 15) + 'Répéter' }),
       E('button', { class: 'btn', onclick: () => { o.visible = !o.visible; this.commit(); this.refresh(); }, html: icon(o.visible ? 'eyeoff' : 'eye', 15) + (o.visible ? 'Masquer' : 'Afficher') }),
       E('button', { class: 'btn danger', onclick: () => this.deleteSel(), html: icon('trash', 15) + 'Supprimer' })));
+  }
+
+  /** Message d'erreur si la valeur v du paramètre d d'un volume de base est impossible, sinon null */
+  basicParamError(o, d, v) {
+    const min = d.min ?? 0;
+    if (!Number.isFinite(v)) return 'Valeur invalide';
+    if (v < min) return min > 0 ? `${d.label} : minimum ${fmtIn(min)} ${d.unit || ''}`.trim() : `${d.label} : la valeur ne peut pas être négative`;
+    if (v > 1e6) return `${d.label} : valeur trop grande (maximum 1 000 000 mm)`;
+    const p = { ...o.params, [d.k]: v };
+    if (o.type === 'tube' && p.di >= p.de) return 'Le Ø intérieur doit être plus petit que le Ø extérieur';
+    if (o.type === 'torus' && p.d >= p.D) return 'Le Ø de section doit être plus petit que le Ø moyen';
+    if (o.type === 'cone' && p.d1 < 0.1 && p.d2 < 0.1) return 'Au moins un des deux diamètres doit être non nul';
+    return null;
   }
 
   sketchLink(o) {
@@ -1532,7 +1565,8 @@ class App {
     if (!this.model.objects.some((o) => this.model.isSolid(o) && !o.role)) return this.toast('Ajoutez d\'abord un solide à percer', true);
     const st = this.lastHole || { kind: 'simple', d: 6.6, depth: 10, through: true, D2: 11, h2: 6.5 };
     const preset = E('select', {}, E('option', { value: '' }, '— Personnalisé —'), ...Object.entries(HOLE_PRESETS).map(([k, v]) => E('option', { value: v }, k)));
-    const kind = E('select', {}, ...['simple', 'lamage', 'fraisage'].map((k) => E('option', { value: k, selected: st.kind === k }, { simple: 'Trou simple', lamage: 'Lamage (vis CHC)', fraisage: 'Fraisage (vis FHC)' }[k])));
+    const kind = E('select', {}, ...HOLE_KINDS.map(([k, l]) => E('option', { value: k, selected: st.kind === k }, l)));
+    const thread = E('select', {}, ...Object.keys(THREADS).map((k) => E('option', { value: k, selected: (st.thread || 'M6') === k }, `${k} × ${fmtIn(THREADS[k][0])} (foret Ø${fmtIn(THREADS[k][1])})`)));
     const d = E('input', { type: 'text', value: fmtIn(st.d) });
     const through = E('input', { type: 'checkbox', checked: st.through });
     const depth = E('input', { type: 'text', value: fmtIn(st.depth) });
@@ -1544,20 +1578,46 @@ class App {
       d.value = fmtIn(+preset.value);
       const cb = CB[+preset.value];
       if (cb) { D2.value = fmtIn(cb[0]); h2.value = fmtIn(cb[1]); }
+      const tap = /^Taraudage (M\d+)/.exec(preset.selectedOptions[0].textContent);
+      if (tap && THREADS[tap[1]]) { kind.value = 'taraudage'; thread.value = tap[1]; }
+      else if (kind.value === 'taraudage') kind.value = 'simple';
+      sync();
     });
+    const sync = () => {
+      const k = kind.value;
+      if (k === 'taraudage') d.value = fmtIn(THREADS[thread.value][1]);
+      threadRow.style.display = k === 'taraudage' ? '' : 'none';
+      D2row.style.display = h2row.style.display = k === 'lamage' || k === 'fraisage' ? '' : 'none';
+      if (k === 'fraisage') h2row.style.display = 'none';
+      depthRow.style.display = through.checked ? 'none' : '';
+    };
+    kind.addEventListener('change', sync);
+    thread.addEventListener('change', sync);
+    through.addEventListener('change', sync);
     const F = (l, i, u = 'mm') => E('div', { class: 'field' }, E('label', {}, l), i, E('span', { class: 'unit' }, u));
+    const threadRow = F('Filetage (ISO gros pas)', thread, ''), depthRow = F('Profondeur', depth), D2row = F('Ø lamage / fraisure', D2), h2row = F('Profondeur du lamage', h2);
     this.modal(E('div', {},
       E('h2', { html: icon('hole', 22) + 'Perçage' }),
-      F('Norme / usage', preset, ''), F('Type', kind, ''), F('Diamètre', d), F('Débouchant', through, ''), F('Profondeur (si non débouchant)', depth),
-      F('Ø lamage / fraisure', D2), F('Profondeur du lamage', h2),
+      F('Norme / usage', preset, ''), F('Type', kind, ''), threadRow, F('Diamètre', d), F('Débouchant', through, ''), depthRow,
+      D2row, h2row,
       E('div', { class: 'note' }, 'Après validation, cliquez sur les faces à percer (plusieurs clics possibles). Le perçage reste modifiable.'),
       E('div', { class: 'actions' }, E('button', { class: 'btn', onclick: () => this.closeModal() }, 'Annuler'),
         E('button', { class: 'btn primary', onclick: () => {
-          const p = { kind: kind.value, d: evalNum(d.value) || 5, through: through.checked, depth: evalNum(depth.value) || 10, D2: evalNum(D2.value) || 10, h2: evalNum(h2.value) || 5 };
+          const p = { kind: kind.value, d: evalNum(d.value), through: through.checked, depth: evalNum(depth.value), D2: evalNum(D2.value), h2: evalNum(h2.value) };
+          if (p.kind === 'taraudage') { p.thread = thread.value; p.d = THREADS[p.thread][1]; }
+          const err = !(p.d >= 0.1) ? 'Diamètre invalide (minimum 0,1 mm)'
+            : !p.through && !(p.depth >= 0.1) ? 'Profondeur invalide (minimum 0,1 mm)'
+              : (p.kind === 'lamage' || p.kind === 'fraisage') && !(p.D2 > p.d) ? `Le Ø de ${p.kind} doit être plus grand que le Ø du trou`
+                : p.kind === 'lamage' && !(p.h2 >= 0.1) ? 'Profondeur du lamage invalide' : null;
+          if (err) return this.toast(err, true);
+          if (!(p.depth >= 0.1)) p.depth = 10;
+          if (!(p.D2 > 0)) p.D2 = p.d * 1.8;
+          if (!(p.h2 > 0)) p.h2 = p.d;
           this.lastHole = p;
           this.closeModal();
-          this.startPlace({ type: 'hole', params: p, name: `Perçage Ø${fmt(p.d)}` }, { target: true, hint: '🔩 Cliquez sur les faces à percer — Échap pour terminer' });
+          this.startPlace({ type: 'hole', params: p, name: p.kind === 'taraudage' ? `Taraudage ${p.thread}` : `Perçage Ø${fmt(p.d)}` }, { target: true, hint: '🔩 Cliquez sur les faces à percer — Échap pour terminer' });
         } }, 'Placer les trous'))));
+    sync();
   }
 
   // ================================================================ modifications
@@ -1603,7 +1663,8 @@ class App {
   }
 
   duplicate() {
-    const sel = this.selObjs();
+    // un enfant dont le parent est aussi sélectionné est déjà copié avec lui
+    const sel = this.selObjs().filter((o, _, all) => !all.some((a) => a !== o && this.isDescendant(o, a)));
     if (!sel.length) return;
     const ids = sel.map((o) => {
       const c = this.cloneDeep(o);
@@ -1664,6 +1725,56 @@ class App {
     this.toast(`${N} exemplaires`);
   }
 
+  mirrorDialog() {
+    const sel = this.selObjs().filter((o) => o.type !== 'sketch');
+    if (!sel.length) return this.toast('Sélectionnez un ou plusieurs solides', true);
+    const plane = E('select', {}, ...[['X', 'Plan YZ (inverse X)'], ['Y', 'Plan XZ (inverse Y)'], ['Z', 'Plan XY (inverse Z)']].map(([v, l]) => E('option', { value: v }, l)));
+    const off = E('input', { type: 'text', value: '0' });
+    const F = (l, i, u = 'mm') => E('div', { class: 'field' }, E('label', {}, l), i, E('span', { class: 'unit' }, u));
+    this.modal(E('div', {},
+      E('h2', { html: icon('mirror', 22) + 'Symétrie' }),
+      E('p', { style: 'color:var(--muted);margin-top:0' }, `${sel.length} objet(s) : une copie symétrique est créée, l'original est conservé.`),
+      F('Plan de symétrie', plane, ''), F('Position du plan (X, Y ou Z)', off),
+      E('div', { class: 'note' }, 'Plan dans le repère global (ou du parent pour un perçage). La vis et les écrous du catalogue gardent un filetage à droite.'),
+      E('div', { class: 'actions' }, E('button', { class: 'btn', onclick: () => this.closeModal() }, 'Annuler'),
+        E('button', { class: 'btn primary', onclick: () => {
+          const v = evalNum(off.value);
+          if (v == null) return this.toast('Position du plan invalide', true);
+          this.closeModal();
+          this.mirror(sel, plane.value, v);
+        } }, 'Créer la copie'))));
+  }
+
+  /** Copie symétrique : géométrie miroir (drapeau mirror = x → -x local) et pose réfléchie */
+  mirror(objs, axis, off = 0) {
+    const i = { X: 0, Y: 1, Z: 2 }[axis];
+    const R = new THREE.Matrix4().makeScale(...[0, 1, 2].map((k) => (k === i ? -1 : 1)));
+    R.setPosition(...[0, 1, 2].map((k) => (k === i ? 2 * off : 0)));
+    const Sx = new THREE.Matrix4().makeScale(-1, 1, 1);
+    const keepThread = (o) => o.type === 'part' && familyById(o.params.family)?.cat === 'Visserie';
+    const setLocal = (c, m) => {
+      const pos = new THREE.Vector3(), q = new THREE.Quaternion(), sc = new THREE.Vector3();
+      m.decompose(pos, q, sc);
+      const e = new THREE.Euler().setFromQuaternion(q, 'XYZ');
+      c.pos = [pos.x, pos.y, pos.z].map((v) => Math.round(v * 1e4) / 1e4);
+      c.rot = [e.x, e.y, e.z].map((v) => Math.round((v / DEG) * 1e4) / 1e4);
+    };
+    const copy = (o, parent, local) => {
+      const c = this.model.add({ ...structuredClone(o), parent, mirror: keepThread(o) ? o.mirror : !o.mirror });
+      if (o.name) c.name = o.name + ' (sym.)';
+      setLocal(c, local);
+      // enfants : repère local conjugué par la symétrie, géométrie symétrisée à son tour
+      for (const k of this.model.children(o.id)) if (k.type !== 'sketch') copy(k, c.id, Sx.clone().multiply(this.model.localMatrix(k)).multiply(Sx));
+      return c;
+    };
+    const roots = objs.filter((o, _, all) => !all.some((a) => a !== o && this.isDescendant(o, a)));
+    const ids = roots.map((o) => copy(o, o.parent, R.clone().multiply(this.model.localMatrix(o)).multiply(Sx)).id);
+    this.commit();
+    this.selection = ids;
+    this.refresh();
+    this.toast(`Copie symétrique créée (plan ${{ X: 'YZ', Y: 'XZ', Z: 'XY' }[axis]})`);
+  }
+
   dropToGround() {
     for (const o of this.selObjs()) {
       if (o.parent != null || o.type === 'sketch') continue;
@@ -1690,8 +1801,15 @@ class App {
     const o = this.selObjs()[0];
     const f = this.model.finalGeometry(o);
     if (!f) return;
-    for (const c of this.model.children(o.id)) this.model.remove(c.id);
-    const key = 'b' + Date.now().toString(36);
+    for (const c of this.model.children(o.id)) {
+      if (c.role) { this.model.remove(c.id); continue; }
+      // enfant non consommé par un booléen : conservé à sa place
+      const wm = this.model.worldMatrix(c);
+      c.parent = o.parent;
+      this.model.setWorldMatrix(c, wm);
+    }
+    delete o.mirror;
+    const key = 'b' + Date.now().toString(36) + this.model.nextId;
     this.model.blobs.set(key, { position: new Float32Array(f.geom.getAttribute('position').array) });
     o.name = this.model.displayName(o);
     o.type = 'mesh';
@@ -2043,6 +2161,7 @@ class App {
       it('Dupliquer', 'duplicate', () => this.duplicate());
       it('Répétition linéaire…', 'patlin', () => this.patternDialog('lin'));
       it('Répétition circulaire…', 'patcirc', () => this.patternDialog('circ'));
+      if (o.type !== 'sketch') it('Symétrie…', 'mirror', () => this.mirrorDialog());
       it(this.isolate ? 'Tout réafficher' : 'Isoler', 'eye', () => this.toggleIsolate());
       it('Masquer', 'eyeoff', () => { o.visible = false; this.commit(); this.refresh(); });
       if (solid) it('Poser au sol', 'ground', () => this.dropToGround());
@@ -2185,8 +2304,14 @@ class App {
         inp = E('input', { type: 'text', value: o.params[f.k], 'data-k': 'hud.' + f.k, style: 'width:120px', onchange: () => apply(inp.value) });
       } else {
         inp = E('input', { type: 'text', inputmode: 'decimal', value: fmtIn(o.params[f.k] ?? 0), 'data-k': 'hud.' + f.k });
-        inp.addEventListener('change', () => { const v = evalNum(inp.value); if (v == null || v < 0) { inp.value = fmtIn(o.params[f.k]); return; } apply(v); });
-        inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); const v = Math.max(0, (evalNum(inp.value) ?? 0) + (e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 10 : 1)); inp.value = fmtIn(v); apply(v); } });
+        const bd = BASIC[o.type]?.params.find((x) => x.k === f.k);
+        inp.addEventListener('change', () => {
+          const v = evalNum(inp.value);
+          const bad = v == null ? 'Valeur invalide' : bd ? this.basicParamError(o, bd, v) : v < 0 ? 'La valeur ne peut pas être négative' : null;
+          if (bad) { inp.value = fmtIn(o.params[f.k]); this.toast(bad, true); return; }
+          apply(v);
+        });
+        inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); const v = Math.max(bd?.min ?? 0, (evalNum(inp.value) ?? 0) + (e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 10 : 1)); if (bd && this.basicParamError(o, bd, v)) return; inp.value = fmtIn(v); apply(v); } });
       }
       row.append(E('label', {}, E('span', {}, f.label + (f.unit ? ` (${f.unit})` : '')), inp));
     }
@@ -2330,7 +2455,7 @@ class App {
       if (o.type === 'weld') { name = `Cordon de soudure a${o.params.a}`; mat = 'Soudure'; L = o.params.L; }
       key = name + '|' + mat;
       let mass = 0;
-      try { mass = (Model.volume(this.model.finalGeometry(o).geom) / 1000) * (MATERIALS[o.material]?.density || 7.85); } catch { /* rien */ }
+      try { mass = (this.model.objectVolume(o) / 1000) * (MATERIALS[o.material]?.density || 7.85); } catch { /* rien */ }
       const r = rows.get(key) || { name, mat, qty: 0, mass, L: 0, objs: [] };
       r.qty++; r.L += L; r.objs.push(o);
       rows.set(key, r);
@@ -2887,19 +3012,23 @@ class App {
     const bodies = this.model.worldBodies();
     if (!bodies.length) return this.toast('Aucun solide visible', true);
     let tv = 0, tm = 0;
-    const box = new THREE.Box3();
+    const box = new THREE.Box3(), G = new THREE.Vector3();
     const rows = bodies.map((b) => {
-      const v = Model.volume(b.geom) / 1000;
+      const v = this.model.objectVolume(b.obj) / 1000;
       const m = v * (MATERIALS[b.obj.material]?.density || 1);
+      const c = Model.massProps(b.geom).center;
       tv += v; tm += m;
+      if (c) G.addScaledVector(c, m);
       b.geom.computeBoundingBox(); box.union(b.geom.boundingBox);
       return `<tr><td>${esc(b.name)}</td><td>${esc(b.obj.material)}</td><td style="text-align:right">${fmt(v)}</td><td style="text-align:right">${fmt(m, 1)}</td></tr>`;
     }).join('');
     const sz = box.getSize(new THREE.Vector3());
+    if (tm > 0) G.divideScalar(tm);
     this.modal(`<h2>${icon('layers', 22)}Propriétés physiques</h2>
       <table style="border-collapse:collapse;width:100%;font-size:12.5px"><tr style="text-align:left;color:var(--muted)"><th>Corps</th><th>Matériau</th><th style="text-align:right">Volume (cm³)</th><th style="text-align:right">Masse (g)</th></tr>${rows}
       <tr style="font-weight:700;border-top:1px solid var(--line)"><td>Total</td><td></td><td style="text-align:right">${fmt(tv)}</td><td style="text-align:right">${fmt(tm, 1)}</td></tr></table>
-      <p>Encombrement global : <b>${fmt(sz.x, 1)} × ${fmt(sz.y, 1)} × ${fmt(sz.z, 1)} mm</b></p>
+      <p>Encombrement global : <b>${fmt(sz.x, 1)} × ${fmt(sz.y, 1)} × ${fmt(sz.z, 1)} mm</b><br>
+      Masse totale : <b>${tm >= 1000 ? fmt(tm / 1000, 3) + ' kg' : fmt(tm, 1) + ' g'}</b> — Centre de gravité de l'ensemble : <b>X ${fmt(G.x, 1)} ; Y ${fmt(G.y, 1)} ; Z ${fmt(G.z, 1)} mm</b></p>
       <div class="actions"><button class="btn" onclick="document.getElementById('modal').classList.add('hidden')">Fermer</button></div>`);
   }
 
