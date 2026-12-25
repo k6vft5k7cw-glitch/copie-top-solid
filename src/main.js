@@ -5,7 +5,7 @@ import { Viewer } from './viewer.js';
 import { Model, MATERIALS, ROLE_LABEL, TYPE_LABEL } from './model.js';
 import { BASIC, HOLE_PRESETS, DEG, basicParams } from './shapes.js';
 import { LIBRARY, CATEGORIES, familyById, partDefaults, partLabel, ONLINE_CATALOGS } from './library.js';
-import { SketchEditor, sketchObject3D, findLoops, sketchShapes, ENTITY_FIELDS, ENTITY_NAMES } from './sketch.js';
+import { SketchEditor, sketchObject3D, findLoops, sketchShapes, sketchIssues, sketchVolumeError, ENTITY_FIELDS, ENTITY_NAMES } from './sketch.js';
 import * as EX from './exporters.js';
 import { importFile } from './importers.js';
 import { SHEET, SHEET_DEFAULTS, sheetFlat } from './sheet.js';
@@ -135,7 +135,7 @@ class App {
     if (this.mode === 'sketch') {
       const o = this.model.get(this.editor.obj.id);
       if (!o) this.exitSketch(true);
-      else { this.editor.obj = o; this.editor.selected.clear(); this.editor.pts = []; }
+      else { this.editor.obj = o; this.editor.selected.clear(); this.editor.pts = []; this.editor.chainStart = null; this.editor.typed = ''; }
     }
     this.selection = this.selection.filter((id) => this.model.get(id));
     this.refresh();
@@ -432,6 +432,7 @@ class App {
       if (d.b === 0) this.onClick(e);
       if (d.b === 2) {
         if (['place', 'measure', 'pickface', 'align', 'weld'].includes(this.mode)) this.cancelMode();
+        else if (this.mode === 'sketch') { this.editor.typed = ''; this.editor.cancel(); this.editor.drawPreview(); }
         else if (this.mode === 'normal') this.contextMenu(e);
       }
     });
@@ -1042,13 +1043,15 @@ class App {
   renderSketchProps(p) {
     const ed = this.editor, o = ed.obj;
     p.append(E('div', { class: 'ph', html: icon('sketch', 22) }, E('input', { value: this.model.displayName(o), 'data-k': 'skname', onchange: (e) => { o.name = e.target.value; this.commit(); this.renderTree(); } })));
-    const loops = findLoops(o.params.entities).length;
-    p.append(E('div', { class: 'sec' }, E('h4', {}, 'Esquisse'), E('div', { class: loops ? 'note' : 'note', html: loops ? `✅ <b>${loops} contour(s) fermé(s)</b> détecté(s) : prêt à extruder.` : '⚠️ Aucun contour fermé pour l\'instant. Fermez un profil pour pouvoir créer un volume.' })));
+    const diag = sketchIssues(o.params.entities), loops = diag.loops;
+    p.append(E('div', { class: 'sec' }, E('h4', {}, 'Esquisse'), E('div', { class: 'note', html: loops && !diag.blocking ? `✅ <b>${loops} contour(s) fermé(s)</b> détecté(s) : prêt à extruder.` : loops ? `⛔ <b>${loops} contour(s) fermé(s)</b> mais profil invalide :` : '⚠️ Aucun contour fermé pour l\'instant. Fermez un profil pour pouvoir créer un volume.' }),
+      ...diag.issues.map((t) => E('div', { class: 'note sk-issue' }, '⚠️ ' + t))));
     if (ed.tool === 'polygon') {
       const s = E('div', { class: 'sec' }, E('h4', {}, 'Polygone'));
       s.append(this.numField('Nombre de côtés', ed.polySides, (v) => { ed.polySides = Math.max(3, Math.round(v)); this.renderProps(); }, '', 'polyn'));
       p.append(s);
     }
+    for (const i of ed.selected) if (!o.params.entities[i]) ed.selected.delete(i);
     const sel = [...ed.selected];
     if (sel.length === 1) {
       const e = o.params.entities[sel[0]];
@@ -1057,13 +1060,15 @@ class App {
         const [k, i] = path.split('.');
         const val = i != null ? e[k][+i] : e[k];
         s.append(this.numField(label, val, (v) => {
-          if (i != null) { const old = e[k].slice(); const nw = e[k].slice(); nw[+i] = v; if (e.type === 'line' || e.type === 'slot') ed.movePoint(old, nw); e[k] = nw; } else e[k] = k === 'n' ? Math.max(3, Math.round(v)) : v;
+          if (k === 'r' && !(v > 0)) { this.toast('Le rayon doit être strictement positif', true); return this.renderProps(); }
+          if ((k === 'w' || k === 'h') && Math.abs(v) < 1e-6) { this.toast('La largeur et la hauteur ne peuvent pas être nulles', true); return this.renderProps(); }
+          if (i != null) { const old = e[k].slice(); const nw = e[k].slice(); nw[+i] = v; if ((e.type === 'line' || e.type === 'slot') && Math.hypot(nw[0] - e[k === 'a' ? 'b' : 'a'][0], nw[1] - e[k === 'a' ? 'b' : 'a'][1]) < 1e-6) { this.toast('Les deux extrémités seraient confondues', true); return this.renderProps(); } if (e.type === 'line' || e.type === 'slot') ed.movePoint(old, nw); e[k] = nw; } else e[k] = k === 'n' ? Math.max(3, Math.round(v)) : v;
           this.sketchChanged();
         }, /a0|a1|rot/.test(k) ? '°' : k === 'n' ? '' : 'mm', 'e.' + path));
       }
-      if (e.type === 'circle') s.append(this.numField('Diamètre', e.r * 2, (v) => { e.r = v / 2; this.sketchChanged(); }, 'mm', 'e.diam'));
+      if (e.type === 'circle') s.append(this.numField('Diamètre', e.r * 2, (v) => { if (!(v > 0)) { this.toast('Le diamètre doit être strictement positif', true); return this.renderProps(); } e.r = v / 2; this.sketchChanged(); }, 'mm', 'e.diam'));
       if (e.type === 'line') {
-        s.append(this.numField('Longueur', Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]), (v) => { this.setLineLength(e, v); }, 'mm', 'e.len'));
+        s.append(this.numField('Longueur', Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]), (v) => { if (!(v > 0)) { this.toast('La longueur doit être strictement positive', true); return this.renderProps(); } this.setLineLength(e, v); }, 'mm', 'e.len'));
         s.append(this.numField('Angle', (Math.atan2(e.b[1] - e.a[1], e.b[0] - e.a[0]) * 180) / Math.PI, (v) => { const L = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]); const nb = [e.a[0] + L * Math.cos(v * DEG), e.a[1] + L * Math.sin(v * DEG)]; ed.movePoint(e.b, nb); e.b = nb; this.sketchChanged(); }, '°', 'e.ang'));
       }
       p.append(s);
@@ -1073,7 +1078,7 @@ class App {
     if (sel.length) {
       const c = (lab, k) => E('button', { class: 'btn', onclick: () => ed.constrain(k) }, lab);
       p.append(E('div', { class: 'sec' }, E('h4', {}, 'Contraintes'), E('div', { class: 'btnrow' }, c('Horizontal', 'H'), c('Vertical', 'V'), c('Parallèle', 'parallel'), c('Perpendiculaire', 'perp'), c('Égal', 'equal'), c('Concentrique', 'concentric')),
-        E('div', { class: 'note' }, 'Astuce : glissez les points à la souris (outil Sélection) ; les lignes connectées suivent. Cliquez une cote affichée pour la modifier.')));
+        E('div', { class: 'note' }, 'Astuce : glissez les points à la souris (outil Sélection) ; les lignes connectées suivent. Cliquez une cote affichée pour la modifier (outil Sélection).')));
     }
     p.append(E('div', { class: 'sec' }, E('h4', {}, 'Saisie au clavier'), E('div', { class: 'note', html: `Pendant un tracé, tapez directement une valeur puis <span class="kbd">Entrée</span> :<br>
       • ligne : <span class="kbd">50</span> (longueur), <span class="kbd">50&lt;30</span> (longueur&lt;angle), <span class="kbd">20;10</span> (dx;dy)<br>
@@ -1557,7 +1562,7 @@ class App {
     }
   }
 
-  updateSketchUI() { this.renderRibbon(); this.renderProps(); this.refreshHint(); this.editor?.drawPreview(); }
+  updateSketchUI() { this.renderRibbon(); this.renderProps(); this.refreshHint(); this.renderSketchDims(); this.editor?.drawPreview(); }
 
   sketchChanged(commit = true) {
     if (commit) this.commit();
@@ -1588,7 +1593,8 @@ class App {
   fromSketch(kind, sk = null) {
     sk = sk || this.findSketch();
     if (!sk) return this.toast('Sélectionnez d\'abord une esquisse (ou créez-en une)', true);
-    if (!findLoops(sk.params.entities).length) return this.toast('L\'esquisse ne contient aucun contour fermé', true);
+    const skErr = sketchVolumeError(sk.params.entities, kind);
+    if (skErr) return this.toast(skErr, true);
     const proceed = (target) => {
       if (this.mode === 'sketch') this.exitSketch(true);
       const count = this.model.objects.filter((o) => o.type === kind || (kind === 'pocket' && o.type === 'extrude')).length + 1;
@@ -2051,8 +2057,9 @@ class App {
     $('#skdims')?.remove();
     this.skDimItems = [];
     if (this.mode !== 'sketch' || this.showSkDims === false) return;
-    const box = E('div', { id: 'skdims' });
     const ed = this.editor, ents = ed.entities;
+    // en cours de tracé, les cotes laissent passer les clics (accrochage aux coins proches)
+    const box = E('div', { id: 'skdims', class: ed.tool === 'select' ? '' : 'passive', title: ed.tool === 'select' ? '' : 'Outil Sélection (Échap) pour modifier les cotes' });
     const add = (pt, txt, onset, cur) => {
       const b = E('button', { class: 'skdim', title: 'Cliquez pour modifier' }, txt);
       b.addEventListener('pointerdown', (ev) => ev.stopPropagation());
