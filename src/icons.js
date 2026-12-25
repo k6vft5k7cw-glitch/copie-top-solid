@@ -26,6 +26,7 @@ const P = {
   duplicate: 'M8 8h12v12H8z M4 16V4h12',
   patlin: 'M3 9h4v6H3z M10 9h4v6h-4z M17 9h4v6h-4z',
   patcirc: 'M12 3a2 2 0 1 0 0.01 0 M19 10a2 2 0 1 0 0.01 0 M16 19a2 2 0 1 0 0.01 0 M8 19a2 2 0 1 0 0.01 0 M5 10a2 2 0 1 0 0.01 0',
+  mirror: 'M12 3v18 M9 6 3 18h6z M15 6l6 12h-6z',
   union: 'M3 8a6 6 0 1 0 12 0a6 6 0 1 0-12 0 M9 16a6 6 0 1 0 12 0a6 6 0 1 0-12 0',
   subtract: 'M3 9h12v12H3z M15 9a6 6 0 0 0-6-6 M15 9h-6V3a6 6 0 0 1 6 6',
   intersect: 'M3 9a6 6 0 1 0 12 0a6 6 0 1 0-12 0 M9 15a6 6 0 1 0 12 0a6 6 0 1 0-12 0',

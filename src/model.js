@@ -1,7 +1,7 @@
 // Modèle du document : objets, transformations, reconstruction paramétrique et booléens
 import * as THREE from 'three';
 import { Brush, Evaluator, ADDITION, SUBTRACTION, INTERSECTION } from 'three-bvh-csg';
-import { BASIC, buildHole, buildWeld, clean, prism, prismEdges, lathe, DEG } from './shapes.js';
+import { BASIC, basicParams, basicVolume, buildHole, buildWeld, clean, prism, prismEdges, lathe, DEG } from './shapes.js';
 import { buildPart, partLabel } from './library.js';
 import { buildSheet, sheetLabel } from './sheet.js';
 import { sketchShapes, revolveProfiles } from './sketch.js';
@@ -75,6 +75,7 @@ export class Model {
       pos: o.pos || [0, 0, 0], rot: o.rot || [0, 0, 0], material: o.material || 'Acier', color: o.color || null,
       visible: o.visible !== false, parent: o.parent ?? null, role: o.role ?? null,
     };
+    if (o.mirror) obj.mirror = true; // géométrie symétrique (copie miroir)
     this.objects.push(obj);
     return obj;
   }
@@ -101,6 +102,7 @@ export class Model {
     this.blobs.set(key, { position: g.getAttribute('position').array.slice() });
     o.type = 'mesh';
     o.params = { blob: key };
+    delete o.mirror; // la symétrie est désormais dans le maillage
   }
 
   localMatrix(o) {
@@ -135,16 +137,24 @@ export class Model {
   isSolid(o) { return o && o.type !== 'sketch'; }
 
   baseKey(o) {
+    const m = o.mirror ? 'M' : '';
     if (o.type === 'extrude' || o.type === 'revolve') {
       const sk = this.get(o.params.sketch);
-      return o.type + JSON.stringify(o.params) + JSON.stringify(sk ? sk.params.entities : null);
+      return m + o.type + JSON.stringify(o.params) + JSON.stringify(sk ? sk.params.entities : null);
     }
-    return o.type + JSON.stringify(o.params);
+    return m + o.type + JSON.stringify(o.params);
   }
 
+  /** Géométrie propre de l'objet (repère local), symétrisée si l'objet est une copie miroir */
   baseGeometry(o) {
+    const g = this.rawGeometry(o);
+    if (!g || !o.mirror || o.type === 'sketch') return g;
+    return mirrorX(clean(g));
+  }
+
+  rawGeometry(o) {
     const p = o.params;
-    if (BASIC[o.type]) return clean(BASIC[o.type].build(p));
+    if (BASIC[o.type]) return clean(BASIC[o.type].build(basicParams(o.type, p)));
     switch (o.type) {
       case 'part': { const g = buildPart(p); return g ? clean(g) : null; }
       case 'sheet': return buildSheet(p);
@@ -237,6 +247,35 @@ export class Model {
     return o.color || (MATERIALS[o.material] || MATERIALS['Acier']).color;
   }
 
+  /**
+   * Volume (mm³) d'un objet : maillage final, corrigé de l'erreur de facettisation du corps de base
+   * quand une formule exacte existe (cylindre, sphère, tore… sont légèrement sous-estimés par leurs facettes).
+   */
+  objectVolume(o) {
+    const f = this.finalGeometry(o);
+    if (!f) return 0;
+    let v = Model.volume(f.geom);
+    const exact = basicVolume(o.type, o.params);
+    if (exact != null) {
+      const base = this.cached('B' + this.baseKey(o), () => this.baseGeometry(o));
+      v += exact - Model.volume(base);
+    }
+    return Math.max(0, v);
+  }
+
+  /** Volume (mm³) et centre de gravité d'une géométrie fermée (volume homogène) */
+  static massProps(g) {
+    const p = g.getAttribute('position').array;
+    let v = 0, cx = 0, cy = 0, cz = 0;
+    for (let i = 0; i < p.length; i += 9) {
+      const d = (p[i] * (p[i + 4] * p[i + 8] - p[i + 5] * p[i + 7]) - p[i + 1] * (p[i + 3] * p[i + 8] - p[i + 5] * p[i + 6]) + p[i + 2] * (p[i + 3] * p[i + 7] - p[i + 4] * p[i + 6])) / 6;
+      v += d;
+      cx += d * (p[i] + p[i + 3] + p[i + 6]) / 4; cy += d * (p[i + 1] + p[i + 4] + p[i + 7]) / 4; cz += d * (p[i + 2] + p[i + 5] + p[i + 8]) / 4;
+    }
+    if (Math.abs(v) < 1e-9) return { volume: 0, center: null };
+    return { volume: Math.abs(v), center: new THREE.Vector3(cx / v, cy / v, cz / v) };
+  }
+
   /** Volume (mm³) d'une géométrie fermée */
   static volume(g) {
     const p = g.getAttribute('position').array;
@@ -294,6 +333,19 @@ export class Model {
     }
     this.cache.clear();
   }
+}
+
+/** Symétrie par rapport au plan YZ local (x → -x), avec inversion du sens des triangles */
+export function mirrorX(g) {
+  g.scale(-1, 1, 1);
+  for (const name of ['position', 'normal']) {
+    const a = g.getAttribute(name);
+    if (!a) continue;
+    const arr = a.array;
+    for (let i = 0; i + 8 < arr.length; i += 9) for (let k = 0; k < 3; k++) { const t = arr[i + 3 + k]; arr[i + 3 + k] = arr[i + 6 + k]; arr[i + 6 + k] = t; }
+    a.needsUpdate = true;
+  }
+  return g;
 }
 
 export function round(v) { return Math.round(v * 1e4) / 1e4; }
