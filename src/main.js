@@ -1880,7 +1880,7 @@ class App {
       b.addEventListener('pointerdown', (ev) => ev.stopPropagation());
       b.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        const inp = E('input', { type: 'text', value: fmtIn(cur), class: 'skdim-in' });
+        const inp = E('input', { type: 'text', inputmode: 'decimal', value: fmtIn(cur), class: 'skdim-in' });
         b.replaceWith(inp);
         inp.focus(); inp.select();
         let finished = false;

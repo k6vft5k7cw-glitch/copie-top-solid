@@ -298,6 +298,8 @@ export class SketchEditor {
   }
 
   onClick(ev) {
+    // écran tactile : pas de survol avant le toucher, le curseur est recalculé à la position du clic
+    if (this.tool !== 'select' && this.tool !== 'fillet' && this.tool !== 'chamfer') this.onMove(ev);
     const p = this.cursor.slice();
     if (this.tool === 'select') return this.pick(ev);
     if (this.tool === 'fillet' || this.tool === 'chamfer') return this.cornerOp(ev, this.tool);
@@ -361,7 +363,7 @@ export class SketchEditor {
     const o = P[P.length - 1];
     const dirTo = () => {
       const dx = this.cursor[0] - o[0], dy = this.cursor[1] - o[1];
-      const l = Math.hypot(dx, dy) || 1;
+      const l = Math.hypot(dx, dy); // curseur sur le point de départ : direction +X par défaut (sinon longueur nulle)
       return l < 1e-9 ? [1, 0] : [dx / l, dy / l];
     };
     if (t === 'line') {
