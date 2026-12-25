@@ -4,7 +4,7 @@
   --panel2: #f6f8fb;
   --line: #d9dfe7;
   --text: #1d2733;
-  --muted: #66758a;
+  --muted: #5a697d;
   --accent: #1565c0;
   --accent2: #e3effc;
   --warn: #c62828;
@@ -367,3 +367,61 @@ main { flex: 1; display: flex; min-height: 0; }
 #busy .spin { display: inline-block; width: 16px; height: 16px; margin-right: 10px; vertical-align: -3px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: busyspin 0.8s linear infinite; }
 @keyframes busyspin { to { transform: rotate(360deg); } }
 body.dragfile #viewport::after { content: 'Déposez le fichier pour l\2019 ouvrir ou l\2019 importer'; position: absolute; inset: 8px; display: flex; align-items: center; justify-content: center; border: 3px dashed var(--accent); border-radius: 12px; background: #1e88e530; backdrop-filter: blur(3px); color: var(--accent); font-size: 18px; font-weight: 700; pointer-events: none; z-index: 30; }
+
+/* ------------------------------------------------ accessibilité : focus clavier visible */
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#tabs button:focus-visible, .paneltabs button:focus-visible { outline-offset: -3px; }
+
+/* ------------------------------------------------ téléphone : compléments (cibles tactiles ≥ 40 px, pas de zoom sur les champs) */
+@media (max-width: 760px) {
+  input, select, textarea { font-size: 16px !important; }
+  .chip { min-height: 40px; }
+  html { touch-action: manipulation; -webkit-text-size-adjust: 100%; }
+  body { overscroll-behavior: none; }
+  .brand { font-size: 0; gap: 0; }
+  #quick button { min-width: 40px; min-height: 40px; display: inline-flex; align-items: center; justify-content: center; }
+  #ai-btn { display: none; }
+  #viewbar { max-height: calc(100% - 12px); overflow-y: auto; scrollbar-width: none; }
+  #viewbar button { width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; padding: 0; }
+  .sheet-handle { min-height: 40px; }
+  .rbtn { min-height: 48px; }
+  #mobnav button { min-height: 48px; }
+  .btn { min-height: 40px; }
+  .chip { padding: 7px 11px; }
+  .tree-row { min-height: 40px; }
+  .tree-row .vis { min-width: 36px; min-height: 36px; }
+  .calc-tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .calc-tabs button { flex: none; min-height: 40px; }
+  #modal .box > div[style*="min-width"] { min-width: 0 !important; }
+  #modal .box .tbl { display: block; overflow-x: auto; }
+  #modal .actions { flex-wrap: wrap; }
+  #hud input, #hud select { min-height: 34px; }
+  #skinput .btn { min-width: 48px; }
+  .ctxmenu { max-height: calc(100dvh - 100px); overflow-y: auto; max-width: calc(100vw - 16px); }
+  .pal-list { max-height: 50dvh; }
+  .pal-list button { min-height: 44px; }
+  #toast { bottom: 96px; width: calc(100vw - 24px); align-items: center; }
+  .ai-keyrow input { min-width: 0; }
+  #ai-panel .ai-head .btn { min-width: 40px; }
+  #ai-panel .ai-sugg { max-height: 28%; overflow-y: auto; }
+  #ai-panel .ai-sugg .chip { min-height: 36px; }
+}
+@media (max-width: 760px) {
+  #mobnav button { min-width: 0; }
+  #mobnav button span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; }
+}
+
+/* ------------------------------------------------ thème sombre : texte foncé sur l'accent clair (contraste ≥ 4,5) */
+:root[data-theme='dark'] .rbtn.active, :root[data-theme='dark'] .rbtn.active .ico, :root[data-theme='dark'] .rbtn.primary, :root[data-theme='dark'] .rbtn.primary .ico,
+:root[data-theme='dark'] .btn.primary, :root[data-theme='dark'] .btn.primary:hover, :root[data-theme='dark'] #sketchbanner, :root[data-theme='dark'] .ai-msg.me { color: #0d1b2a; }
+:root[data-theme='dark'] #sketchbanner button { background: #0d1b2a; color: var(--accent); }
+@media (max-width: 760px) {
+  #skinput input { min-width: 0; }
+  #mobnav button span { font-size: 10px; padding: 0 1px; }
+  #ai-panel { position: fixed; inset: 0; width: auto; border-radius: 0; border: 0; z-index: 45; padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+  #ai-panel .ai-msgs { min-height: 40%; }
+  #ai-panel .ai-sugg { max-height: 22%; }
+  #ai-panel textarea { min-height: 64px; }
+  .pal-list button { flex-wrap: wrap; gap: 2px 12px; }
+  .pal-list button small { flex-basis: 100%; padding-left: 30px; }
+}

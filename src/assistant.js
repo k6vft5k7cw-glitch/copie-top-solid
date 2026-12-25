@@ -6,6 +6,46 @@ import { SHEET, SHEET_DEFAULTS } from './sheet.js';
 import { MATERIALS } from './model.js';
 import { icon } from './icons.js';
 import { THREADS } from './calc.js';
+import { ENTITY_FIELDS } from './sketch.js';
+
+const finite = (v) => typeof v === 'number' && Number.isFinite(v);
+const pt2 = (p) => Array.isArray(p) && p.length >= 2 && finite(+p[0]) && finite(+p[1]);
+/** Vérifie les paramètres numériques d'un volume ou d'une tôle d'après leur définition (nombre, minimum, cote non nulle) */
+function checkParams(defs, params) {
+  for (const d of defs || []) {
+    if (d.options || d.text || typeof d.def !== 'number' || params[d.k] == null) continue;
+    const v = Number(String(params[d.k]).replace(',', '.'));
+    if (!Number.isFinite(v)) throw new Error(`${d.k} (${d.label}) doit être un nombre`);
+    if ((d.min != null && v < d.min) || (d.def > 0 && d.min != null && d.min >= 0 && v <= 0)) throw new Error(`${d.k} (${d.label}) doit être supérieur à ${d.def > 0 ? 0 : d.min}`);
+    if (d.max != null && v > d.max) throw new Error(`${d.k} (${d.label}) doit être au plus ${d.max}`);
+    params[d.k] = v;
+  }
+  return params;
+}
+/** Une géométrie vide ou avec des coordonnées NaN signale des paramètres incohérents */
+function checkGeom(g) {
+  const a = g?.attributes?.position?.array;
+  if (!a || !a.length) throw new Error('paramètres incohérents : volume vide');
+  for (let k = 0; k < a.length; k += 97) if (!Number.isFinite(a[k])) throw new Error('paramètres incohérents (géométrie invalide)');
+}
+const paramDefs = (o) => (BASIC[o.type] ? BASIC[o.type].params : o.type === 'sheet' ? SHEET[o.params.kind]?.params : null);
+
+/** Vérifie et normalise les entités 2D envoyées par l'IA (évite une esquisse corrompue) */
+function checkEntities(list) {
+  if (!Array.isArray(list) || !list.length) throw new Error('entities doit être une liste non vide d\'entités 2D');
+  return list.map((e, k) => {
+    if (!e || typeof e !== 'object' || !ENTITY_FIELDS[e.type] || e.type === 'poly') throw new Error(`entité ${k} : type inconnu (${e?.type}). Types : line, rect, circle, arc, polygon, slot`);
+    const o = { ...e };
+    for (const [f] of ENTITY_FIELDS[e.type]) {
+      const [a, i] = f.split('.');
+      if (i != null) { if (!pt2(o[a])) throw new Error(`entité ${k} (${e.type}) : ${a} doit être [x, y]`); o[a] = [+o[a][0], +o[a][1]]; }
+      else { if (o[a] == null && (a === 'rot' || a === 'x' || a === 'y')) o[a] = 0; o[a] = Number(o[a]); if (!finite(o[a])) throw new Error(`entité ${k} (${e.type}) : ${a} doit être un nombre`); }
+    }
+    if ((o.r != null && o.r <= 0) || (e.type === 'rect' && (o.w === 0 || o.h === 0))) throw new Error(`entité ${k} (${e.type}) : dimension nulle ou négative`);
+    if (e.type === 'polygon') o.n = Math.max(3, Math.round(o.n));
+    return o;
+  });
+}
 
 const E = (tag, props = {}, ...kids) => {
   const e = document.createElement(tag);
@@ -40,6 +80,7 @@ Le logiciel couvre aussi l'atelier : G-code de découpe (laser, plasma, oxycoupa
 Commence par get_project si tu as besoin de connaître le projet. Ne supprime rien sans demande explicite.`;
 }
 
+const touchUI = () => window.matchMedia?.('(pointer: coarse)').matches;
 const KEY_STORE = 'formacad.apikey';
 const getKey = () => { try { return localStorage.getItem(KEY_STORE) || ''; } catch { return ''; } };
 const setKey = (k) => { try { if (k) localStorage.setItem(KEY_STORE, k); else localStorage.removeItem(KEY_STORE); } catch { /* stockage indisponible */ } };
@@ -66,7 +107,7 @@ export class Assistant {
     const app = this.app, M = app.model;
     const log = (t) => this.log(t);
     const done = (o) => { app.commit(); app.selection = o ? [o.id] : app.selection; app.refresh(); };
-    const num3 = (v, d = [0, 0, 0]) => (Array.isArray(v) && v.length === 3 ? v.map(Number) : d);
+    const num3 = (v, d = [0, 0, 0]) => (Array.isArray(v) && v.length === 3 && v.every((x) => Number.isFinite(Number(x))) ? v.map(Number) : d);
     const summary = (o) => ({ id: o.id, name: M.displayName(o), type: o.type, params: o.type === 'mesh' ? '(maillage importé)' : o.type === 'sketch' ? `${o.params.entities.length} entités` : o.params, pos: o.pos, rot: o.rot, material: o.material, parent: o.parent, role: o.role, visible: o.visible });
     return [
       {
@@ -88,7 +129,8 @@ export class Assistant {
             params = { ...partDefaults(fam, params.size), ...params };
           } else throw new Error('type inconnu : ' + type);
           const o = M.add({ type, params, pos: num3(i.pos), rot: num3(i.rot), material: MATERIALS[i.material] ? i.material : (type === 'part' && familyById(params.family)?.cat === 'Profilés aluminium' ? 'Aluminium' : 'Acier'), name: i.name ? String(i.name) : '' });
-          M.baseGeometry(o); // valide (lève une erreur si paramètres incohérents)
+          checkParams(paramDefs(o), o.params);
+          checkGeom(M.baseGeometry(o)); // valide (lève une erreur si paramètres incohérents)
           log('➕ ' + M.displayName(o));
           done(o);
           return summary(o);
@@ -106,6 +148,7 @@ export class Assistant {
           if (i.material && MATERIALS[i.material]) { o.material = i.material; o.color = null; }
           if (i.name != null) o.name = String(i.name);
           if (typeof i.visible === 'boolean') o.visible = i.visible;
+          if (o.type !== 'mesh' && o.type !== 'sketch') { checkParams(paramDefs(o), o.params); checkGeom(M.baseGeometry(o)); } // paramètres incohérents : erreur, modification annulée
           log('✏️ ' + M.displayName(o));
           done(o);
           return summary(o);
@@ -122,6 +165,7 @@ export class Assistant {
         execute: (i) => {
           const t = M.get(Number(i.target_id));
           if (!t || !M.isSolid(t)) throw new Error('solide cible introuvable');
+          if (i.kind !== 'taraudage' && !(Number(i.d) > 0)) throw new Error('d (diamètre) doit être un nombre positif');
           const p = { kind: ['lamage', 'fraisage'].includes(i.kind) ? i.kind : 'simple', d: Number(i.d), through: i.through !== false, depth: Number(i.depth) || 10, D2: Number(i.D2) || Number(i.d) * 1.7, h2: Number(i.h2) || Number(i.d) };
           let name = `Perçage Ø${p.d}`;
           if (i.kind === 'taraudage') {
@@ -140,10 +184,14 @@ export class Assistant {
         name: 'sketch_extrude', description: 'Crée une esquisse sur un plan (XY par défaut, décalage offset) avec des entités 2D, puis l\'extrude de h (ou la creuse dans target_id si pocket=true). Renvoie l\'id du volume.',
         inputSchema: { type: 'object', properties: { plane: { type: 'string', enum: ['XY', 'XZ', 'YZ'] }, offset: { type: 'number' }, entities: { type: 'array', items: { type: 'object' } }, h: { type: 'number' }, pocket: { type: 'boolean' }, target_id: { type: 'number' }, name: { type: 'string' }, material: { type: 'string' } }, required: ['entities', 'h'] },
         execute: (i) => {
+          const entities = checkEntities(i.entities);
+          if (!(Number(i.h) > 0)) throw new Error('h (hauteur d\'extrusion) doit être un nombre positif');
+          if (i.pocket && !M.get(Number(i.target_id))) throw new Error('target_id (solide à creuser) requis pour une poche');
+          if (i.plane != null && !['XY', 'XZ', 'YZ'].includes(i.plane)) throw new Error('plane doit être XY, XZ ou YZ');
           const P = { XY: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], XZ: [[1, 0, 0], [0, 0, 1], [0, -1, 0]], YZ: [[0, 1, 0], [0, 0, 1], [1, 0, 0]] }[i.plane || 'XY'] || [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
           const [u, v, n] = P.map((a) => new THREE.Vector3(...a));
           const m = new THREE.Matrix4().makeBasis(u, v, n).setPosition(n.clone().multiplyScalar(Number(i.offset) || 0));
-          const sk = M.add({ type: 'sketch', name: (i.name || 'Esquisse') + ' (esquisse)', params: { entities: i.entities }, visible: false });
+          const sk = M.add({ type: 'sketch', name: (i.name || 'Esquisse') + ' (esquisse)', params: { entities }, visible: false });
           M.setWorldMatrix(sk, m);
           const o = M.add({ type: 'extrude', name: i.name ? String(i.name) : '', params: { sketch: sk.id, h: Number(i.h), dir: i.pocket ? 'Inverse' : 'Normale' }, material: MATERIALS[i.material] ? i.material : 'Acier' });
           M.setWorldMatrix(o, m);
@@ -164,7 +212,11 @@ export class Assistant {
         execute: (i) => {
           const t = M.get(Number(i.target_id));
           if (!t) throw new Error('cible introuvable');
-          for (const id of i.tool_ids || []) { const b = M.get(Number(id)); if (!b || b === t) continue; const wm = M.worldMatrix(b); b.parent = t.id; b.role = ['cut', 'add', 'inter'].includes(i.op) ? i.op : 'cut'; M.setWorldMatrix(b, wm); }
+          if (!['cut', 'add', 'inter'].includes(i.op)) throw new Error('op doit être cut, add ou inter');
+          const ids = Array.isArray(i.tool_ids) ? i.tool_ids : i.tool_ids != null ? [i.tool_ids] : [];
+          if (!ids.length) throw new Error('tool_ids : liste des objets outils requise');
+          const ancestor = (b) => { for (let x = t, n = 0; x && n < 100; x = M.get(x.parent), n++) if (x === b) return true; return false; };
+          for (const id of ids) { const b = M.get(Number(id)); if (!b || b === t) continue; if (ancestor(b)) throw new Error(`${M.displayName(b)} contient déjà la cible : opération circulaire refusée`); const wm = M.worldMatrix(b); b.parent = t.id; b.role = ['cut', 'add', 'inter'].includes(i.op) ? i.op : 'cut'; M.setWorldMatrix(b, wm); }
           log('⚙️ Booléen sur ' + M.displayName(t));
           done(t);
           return 'ok';
@@ -183,10 +235,24 @@ export class Assistant {
           else if (w === 'calc') this.after = () => app.calcDialog(i.tab || 'fit');
           else if (w === 'cam' || w === 'mill') { if (i.id) app.selection = [Number(i.id)]; this.after = () => app.camDialog(w === 'mill' ? 'mill' : 'laser'); }
           else if (w === 'nest') this.after = () => app.nestDialog();
+          else throw new Error('what inconnu : ' + w + '. Valeurs : fit, iso, front, top, right, flat, drawing, bom, calc, cam, mill, nest');
           return 'ok';
         },
       },
-    ];
+    ].map((t) => ({ ...t, execute: (input) => this.safeRun(t, input) }));
+  }
+
+  /** Exécute un outil : en cas d'erreur, le projet revient exactement à son état d'avant (pas d'objet à moitié créé) */
+  safeRun(t, input) {
+    const app = this.app, M = app.model, snap = M.snapshot(), sel = app.selection.slice();
+    try { return t.execute(input && typeof input === 'object' ? input : {}); } catch (e) {
+      if (M.snapshot() !== snap) {
+        M.restore(snap);
+        app.selection = sel.filter((id) => M.get(id));
+        try { app.refresh(); } catch { /* rien */ }
+      }
+      throw e instanceof Error ? e : new Error(String(e));
+    }
   }
 
   /** 'claude' (page claude.ai), 'api' (clé API) ou null */
@@ -205,8 +271,9 @@ export class Assistant {
         E('button', { class: 'btn primary', onclick: () => { const k = inp.value.trim(); if (!/^sk-ant-/.test(k)) { this.app.toast('Clé invalide : elle commence par « sk-ant- »', true); return; } setKey(k); box.remove(); this.addMsg('ai', '✅ Clé enregistrée. Je suis prêt : décrivez ce que vous voulez concevoir.'); } }, 'Enregistrer')),
       getKey() ? E('button', { class: 'btn', style: 'margin-top:6px', onclick: () => { setKey(''); inp.value = ''; this.app.toast('Clé supprimée de cet ordinateur'); } }, 'Supprimer la clé enregistrée') : null);
     this.msgs.append(box);
-    this.msgs.scrollTop = 1e9;
-    setTimeout(() => inp.focus(), 50);
+    // on montre le début de l'encadré (lien claude.ai) ; pas de clavier qui surgit sur téléphone
+    this.msgs.scrollTop = box.offsetTop - this.msgs.offsetTop - 6;
+    if (!touchUI()) setTimeout(() => inp.focus(), 50);
   }
 
   // ------------------------------------------------------------ interface
@@ -252,7 +319,7 @@ export class Assistant {
     };
     send.onclick = go;
     ta.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); go(); } });
-    setTimeout(() => ta.focus(), 50);
+    if (!touchUI()) setTimeout(() => ta.focus(), 50);
     p.querySelector('.ai-head').insertBefore(E('button', { class: 'btn', title: 'Clé API Anthropic (version téléchargée)', onclick: () => this.keyBox(), html: '🔑' }), p.querySelector('.ai-head').lastChild);
     this.ready.then((s) => { if (!s && !getKey()) this.keyBox(); });
   }

@@ -31,6 +31,7 @@ const E = (tag, props = {}, ...kids) => {
     else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? '' : v);
   }
   for (const c of kids.flat()) if (c != null && c !== false) e.append(c.nodeType ? c : document.createTextNode(c));
+  if (tag === 'button' && props?.title && !props['aria-label'] && !e.textContent.trim()) e.setAttribute('aria-label', props.title);
   return e;
 };
 const fmt = (v, d = 2) => (Math.round(v * 10 ** d) / 10 ** d).toLocaleString('fr-FR', { maximumFractionDigits: d });
@@ -222,7 +223,9 @@ class App {
   }
 
   setupMobile() {
-    document.querySelectorAll('#mobnav button').forEach((btn) => btn.addEventListener('click', () => this.setSheet(btn.dataset.sheet)));
+    document.querySelectorAll('#mobnav button[data-sheet]').forEach((btn) => btn.addEventListener('click', () => { if (this.ai.panel) this.ai.toggle(); this.setSheet(btn.dataset.sheet); }));
+    $('#mobnav [data-cmd=search]')?.addEventListener('click', () => { this.setSheet('none'); this.openPalette(); });
+    $('#mobnav [data-cmd=ai]')?.addEventListener('click', () => { this.setSheet('none'); this.ai.toggle(); });
     for (const id of ['#left', '#right']) {
       $(id).prepend(E('button', { class: 'sheet-handle', onclick: () => this.setSheet('none') }, '▾ Fermer'));
     }
@@ -235,15 +238,60 @@ class App {
     const cv = this.viewer.renderer.domElement;
     let t = null, start = null;
     cv.addEventListener('pointerdown', (e) => {
-      if (e.pointerType !== 'touch' || this.mode !== 'normal') return;
+      if (e.pointerType !== 'touch') return;
+      this.longPressed = false; // un appui long sans « clic » final ne doit pas avaler le toucher suivant
+      if (this.mode !== 'normal' || this.multiTouch) return;
       start = { x: e.clientX, y: e.clientY };
       clearTimeout(t);
-      t = setTimeout(() => { this.longPressed = true; this.contextMenu({ clientX: start.x, clientY: start.y }); }, 550);
+      t = setTimeout(() => {
+        this.longPressed = true;
+        // le navigateur peut envoyer un « clic » au lever du doigt : il ne doit pas activer l'entrée du menu située sous le doigt
+        let until = Infinity;
+        const block = (k) => { if (performance.now() < until && k.target.closest?.('.ctxmenu')) { k.stopPropagation(); k.preventDefault(); } };
+        window.addEventListener('click', block, true);
+        const lift = () => { if (until !== Infinity) return; until = performance.now() + 500; setTimeout(() => window.removeEventListener('click', block, true), 700); };
+        for (const ev of ['pointerup', 'pointercancel']) window.addEventListener(ev, lift, { once: true, capture: true });
+        setTimeout(lift, 8000);
+        this.contextMenu({ clientX: start.x, clientY: start.y });
+      }, 550);
     });
     const cancel = (e) => { if (start && e && e.type === 'pointermove' && Math.hypot(e.clientX - start.x, e.clientY - start.y) < 10) return; clearTimeout(t); };
     cv.addEventListener('pointermove', cancel);
     cv.addEventListener('pointerup', () => clearTimeout(t));
     cv.addEventListener('pointercancel', () => clearTimeout(t));
+    // geste à 2 doigts (zoom, déplacement) : aucun clic ni appui long ne doit en sortir
+    const touches = new Set();
+    // si le 1er doigt a saisi le gizmo ou une poignée de cote, le 2e doigt annule ce déplacement (sinon le zoom déplace la pièce)
+    let grab = null;
+    cv.addEventListener('pointerdown', (e) => {
+      if (e.pointerType !== 'touch') return;
+      if (!touches.size) {
+        this.multiTouch = false;
+        const g = this.viewer.tc.object, o = g && this.model.get(g.userData.id);
+        grab = o ? { o, pos: o.pos.slice(), rot: o.rot.slice(), p: g.position.clone(), q: g.quaternion.clone() } : null;
+      }
+      touches.add(e.pointerId);
+      if (touches.size < 2) return;
+      this.multiTouch = true;
+      clearTimeout(t);
+      const tc = this.viewer.tc;
+      if (tc.enabled) { tc.enabled = false; this._tcOff = true; } // le gizmo ignore le geste à 2 doigts
+      if (tc.dragging && grab && tc.object) {
+        grab.o.pos = grab.pos; grab.o.rot = grab.rot;
+        tc.object.position.copy(grab.p); tc.object.quaternion.copy(grab.q);
+        tc.dragging = false; tc.axis = null;
+        this.commit(); this.refresh();
+        this.viewer.controls.enabled = true;
+        this.updateXYZFields(grab.o);
+      }
+      if (this.handleDrag) {
+        const H = this.handleDrag;
+        H.obj.params = JSON.parse(H.before);
+        this.handleUp();
+        this.rebuildScene();
+      }
+    }, { capture: true });
+    for (const ev of ['pointerup', 'pointercancel']) window.addEventListener(ev, (e) => { touches.delete(e.pointerId); if (!touches.size && this._tcOff) { this._tcOff = false; this.viewer.tc.enabled = true; } });
   }
 
   showPane(p, fromSheet = false) {
@@ -447,8 +495,8 @@ class App {
       if (this.handleDrag) { this.handleUp(); this.down = null; return; }
       const d = this.down;
       this.down = null;
-      if (!d) return;
-      if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 5 || d.axis) return;
+      if (!d || (e.pointerType === 'touch' && this.multiTouch)) return;
+      if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > (e.pointerType === 'touch' ? 10 : 5) || d.axis) return;
       if (d.b === 0) this.onClick(e);
       if (d.b === 2) {
         if (['place', 'measure', 'pickface', 'align', 'weld'].includes(this.mode)) this.cancelMode();
@@ -494,7 +542,10 @@ class App {
     if (ctrl && e.key.toLowerCase() === 'o') { e.preventDefault(); return this.openFile('.fcad,.json'); }
     if (ctrl && e.key.toLowerCase() === 'k') { e.preventDefault(); return this.openPalette(); }
     this.closeMenu();
-    if (typing) { if (e.key === 'Escape') e.target.blur(); return; }
+    if (typing) {
+      if (e.key === 'Escape') { if (e.target.closest?.('#modal') && !$('#modal').classList.contains('hidden')) this.closeModal(); else e.target.blur(); }
+      return;
+    }
     if (!$('#modal').classList.contains('hidden')) { if (e.key === 'Escape') this.closeModal(); return; }
     if (ctrl && e.key.toLowerCase() === 'z' && !e.shiftKey) { e.preventDefault(); return this.undo(); }
     if (ctrl && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) { e.preventDefault(); return this.redo(); }
@@ -503,7 +554,7 @@ class App {
     if (ctrl && e.key.toLowerCase() === 'a') { e.preventDefault(); this.select(this.model.roots().map((o) => o.id)); return; }
     if (ctrl) return;
     switch (e.key) {
-      case 'Escape': if (this.mode !== 'normal') this.cancelMode(); else this.select([]); break;
+      case 'Escape': if (this.mode !== 'normal') this.cancelMode(); else if (this.ai.panel) this.ai.toggle(); else this.select([]); break;
       case 'Delete': case 'Backspace': if (this.selection.length) this.deleteSel(); break;
       case 'f': case 'F': this.fitView(); break;
       case 'm': case 'M': if (this.selection.length) this.setGizmo('translate'); break;
@@ -2298,8 +2349,8 @@ class App {
       m.style.pointerEvents = 'none';
       setTimeout(() => { m.style.pointerEvents = ''; }, 450);
     } else {
-      m.style.left = Math.min(e.clientX, innerWidth - r.width - 8) + 'px';
-      m.style.top = Math.min(e.clientY, innerHeight - r.height - 8) + 'px';
+      m.style.left = Math.max(8, Math.min(e.clientX, innerWidth - r.width - 8)) + 'px';
+      m.style.top = Math.max(8, Math.min(e.clientY, innerHeight - r.height - 8)) + 'px';
     }
     this.menu = m;
     setTimeout(() => window.addEventListener('pointerdown', this._closer = (ev) => { if (!m.contains(ev.target)) this.closeMenu(); }), 0);
@@ -2324,7 +2375,27 @@ class App {
       for (const g of this.ribbonDef()) for (const b of g.b) cmds.push({ label: b.label, group: `Esquisse › ${g.g}`, ic: b.ic, fn: b.fn, kw: b.title || '' });
     }
     this.mode = saveMode;
-    for (const [v, l] of [['iso', 'Vue isométrique'], ['front', 'Vue de face'], ['top', 'Vue de dessus'], ['right', 'Vue de droite']]) cmds.push({ label: l, group: 'Affichage', ic: v, fn: () => this.setStdView(v) });
+    // synonymes du métier pour retrouver une commande avec ses mots
+    const SYN = {
+      'Perçage': 'trou percer taraudage tarauder lamage fraisure', 'Distance': 'mesurer mesure cote', 'Plan 2D (DXF / PDF)': 'mise en plan dessin cartouche',
+      'Programme découpe': 'gcode cnc laser plasma oxycoupage', 'Programme fraisage': 'gcode cnc usinage contournage', 'Imbrication': 'nesting placement tole',
+      'Calculateurs': 'calcul', 'Développé (DXF)': 'mise a plat flan', 'Thème clair / sombre': 'mode nuit sombre', 'Cordon de soudure': 'souder',
+      'Soustraire': 'booleen enlever', 'Enregistrer projet': 'sauver sauvegarder fcad', 'Raccourcis': 'aide clavier touches', 'Pas à pas': 'tutoriel guide aide apprendre', 'Unir': 'booleen fusionner', 'Nouvelle esquisse': 'dessiner profil 2d', 'Contact face / face': 'contrainte assemblage plaquer',
+    };
+    for (const c of cmds) if (SYN[c.label]) c.kw += ' ' + SYN[c.label];
+    if (this.mode === 'normal') {
+      cmds.push({ label: 'Congé / chanfrein', group: 'Créer › Arêtes', ic: 'filletc', kw: 'arrondi rayon arete', fn: () => {
+        const o = this.selObjs()[0];
+        const sk = o?.type === 'sketch' ? o : o?.params?.sketch && this.model.get(o.params.sketch);
+        if (o && (o.type === 'box' || o.type === 'extrude')) { if (this.isMobile() && !document.body.classList.contains('sheet-props')) this.setSheet('props'); this.toast(o.type === 'box' ? 'Réglez « Congé des arêtes » dans les propriétés' : 'Réglez « Arêtes haut / bas » dans les propriétés'); }
+        else if (sk) { this.enterSketch(sk); this.editor.setTool('fillet'); }
+        else this.toast('Congé : dans une esquisse (outil Congé, touche G), ou propriété « Congé des arêtes » d\'un bloc / « Arêtes haut / bas » d\'une extrusion');
+      } });
+    }
+    for (const [l, ic, fn, kw] of [['Nouveau projet', 'new', () => this.newProject(), 'vide effacer'], ['Ouvrir un projet', 'open', () => this.openFile('.fcad,.json'), 'charger fichier fcad'],
+      ['Annuler', 'undo', () => this.undo(), 'ctrl+z retour'], ['Rétablir', 'redo', () => this.redo(), 'ctrl+y refaire'],
+      ['Tout afficher', 'fit', () => this.fitView(), 'zoom cadrer recentrer']]) cmds.push({ label: l, group: 'Projet', ic, fn, kw });
+    for (const [v, l] of [['iso', 'Vue isométrique'], ['front', 'Vue de face'], ['top', 'Vue de dessus'], ['right', 'Vue de droite']]) cmds.push({ label: l, group: 'Affichage', ic: v, fn: () => this.setStdView(v), kw: 'vue camera' });
     if (this.selection.length) for (const m of Object.keys(MATERIALS)) cmds.push({ label: 'Matériau : ' + m, group: 'Sélection', ic: 'layers', fn: () => { for (const o of this.selObjs()) { o.material = m; o.color = null; } this.commit(); this.refresh(); } });
     for (const f of LIBRARY) for (const sz of Object.keys(f.sizes)) cmds.push({ label: `${f.name} ${sz}`, group: `Catalogue › ${f.std}`, ic: FAMILY_ICON(f), fn: () => this.placePart(f, sz), kw: f.cat });
     return cmds;
@@ -2334,10 +2405,11 @@ class App {
     if (this.palette) return;
     this.closeMenu();
     const cmds = this.commandList();
-    const norm = (t) => t.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+    const norm = (t) => t.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[-'’]/g, '');
     const idx = cmds.map((c) => norm(`${c.label} ${c.group} ${c.kw}`));
     const labs = cmds.map((c) => norm(c.label));
-    const input = E('input', { type: 'text', placeholder: 'Que voulez-vous faire ? (ex. : coude, bride DN100, percer, développé, M8…)' });
+    const kws = cmds.map((c) => norm(`${c.label} ${c.kw}`));
+    const input = E('input', { type: 'search', placeholder: 'Que voulez-vous faire ? (ex. : coude, bride DN100, percer, développé, M8…)', 'aria-label': 'Rechercher une commande', autocomplete: 'off', enterkeyhint: 'go' });
     const list = E('div', { class: 'pal-list' });
     const wrap = E('div', { id: 'palette' }, E('div', { class: 'pal-box' }, input, list));
     let shown = [], sel = 0;
@@ -2352,6 +2424,7 @@ class App {
         const lab = labs[i];
         let sc = 0;
         if (lab === q) sc = 100; else if (lab.startsWith(q)) sc = 60; else if (terms.every((t) => lab.includes(t))) sc = 40;
+        else if (terms.every((t) => kws[i].includes(t))) sc = 10;
         if (cmds[i].group.startsWith('Catalogue')) sc -= 5;
         scored.push([sc, i]);
       }
