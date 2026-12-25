@@ -18,10 +18,17 @@ function shank(d, Lg, p = {}) {
   return p.thread && p.thread.startsWith('Réel') ? threadedRod(d, pitchOf(d), Lg, -Lg, true) : cyl(d / 2, Lg, -Lg, 32);
 }
 
+/** Oriente un profilé extrudé selon Z (section dans XY, hauteur selon Y) : pour X et Y, la hauteur de la section reste verticale (Z). */
+function profAxis(g, axis) {
+  if (axis === 'X') g.applyMatrix4(new THREE.Matrix4().set(0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1)); // (x, y, z) → (z, x, y)
+  else if (axis === 'Y') g.applyMatrix4(new THREE.Matrix4().set(-1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1)); // (x, y, z) → (-x, z, y)
+  return g;
+}
+
 const families = [
   // ------------------------------------------------------------------ VISSERIE
   {
-    id: 'iso4762', cat: 'Visserie', name: 'Vis CHC – tête cylindrique six pans creux', std: 'ISO 4762',
+    id: 'iso4762', cat: 'Visserie', name: 'Vis CHC – tête cylindrique six pans creux', std: 'ISO 4762', kw: 'BTR',
     cols: ['d', 'dk', 'k', 's', 't'],
     sizes: {
       M3: [3, 5.5, 3, 2.5, 1.3], M4: [4, 7, 4, 3, 2], M5: [5, 8.5, 5, 4, 2.5], M6: [6, 10, 6, 5, 3], M8: [8, 13, 8, 6, 4],
@@ -37,7 +44,7 @@ const families = [
     label: (sz, p) => `Vis CHC ${sz}x${p.L}`,
   },
   {
-    id: 'iso4017', cat: 'Visserie', name: 'Vis H – tête hexagonale', std: 'ISO 4017',
+    id: 'iso4017', cat: 'Visserie', name: 'Vis H – tête hexagonale', std: 'ISO 4017', kw: 'boulon',
     cols: ['d', 's', 'k'],
     sizes: {
       M3: [3, 5.5, 2], M4: [4, 7, 2.8], M5: [5, 8, 3.5], M6: [6, 10, 4], M8: [8, 13, 5.3], M10: [10, 16, 6.4], M12: [12, 18, 7.5],
@@ -46,6 +53,23 @@ const families = [
     extra: [L(25), THREAD], defSize: 'M8',
     build: ([d, s, k], p) => merge([prism(makeShape(polyPts(6, hexR(s))), k), shank(d, p.L, p)]),
     label: (sz, p) => `Vis H ${sz}x${p.L}`,
+  },
+  {
+    id: 'iso4014', cat: 'Visserie', name: 'Vis H – tête hexagonale partiellement filetée', std: 'ISO 4014', kw: 'boulon',
+    cols: ['d', 's', 'k'],
+    sizes: {
+      M5: [5, 8, 3.5], M6: [6, 10, 4], M8: [8, 13, 5.3], M10: [10, 16, 6.4], M12: [12, 18, 7.5],
+      M14: [14, 21, 8.8], M16: [16, 24, 10], M20: [20, 30, 12.5], M24: [24, 36, 15],
+    },
+    extra: [L(50), THREAD], defSize: 'M10',
+    build: ([d, s, k], p) => {
+      // longueur filetée b (ISO 4014) : 2d + 6 (L ≤ 125), 2d + 12 (L ≤ 200), 2d + 25 au-delà
+      const b = Math.min(p.L, 2 * d + (p.L <= 125 ? 6 : p.L <= 200 ? 12 : 25));
+      const head = prism(makeShape(polyPts(6, hexR(s))), k);
+      if (!(p.thread && p.thread.startsWith('Réel'))) return merge([head, cyl(d / 2, p.L, -p.L, 32)]);
+      return merge([head, p.L > b ? cyl(d / 2, p.L - b + 0.01, -(p.L - b), 32) : null, threadedRod(d, pitchOf(d), b, -p.L, true)]);
+    },
+    label: (sz, p) => `Vis H ${sz}x${p.L} (ISO 4014)`,
   },
   {
     id: 'iso10642', cat: 'Visserie', name: 'Vis FHC – tête fraisée six pans creux', std: 'ISO 10642',
@@ -117,9 +141,20 @@ const families = [
     label: (sz) => `Écrou H ${sz}`,
   },
   {
+    id: 'iso4035', cat: 'Visserie', name: 'Écrou hexagonal bas (contre-écrou)', std: 'ISO 4035',
+    cols: ['d', 's', 'm'],
+    sizes: {
+      M3: [3, 5.5, 1.8], M4: [4, 7, 2.2], M5: [5, 8, 2.7], M6: [6, 10, 3.2], M8: [8, 13, 4], M10: [10, 16, 5], M12: [12, 18, 6],
+      M14: [14, 21, 7], M16: [16, 24, 8], M20: [20, 30, 10], M24: [24, 36, 12],
+    },
+    extra: [], defSize: 'M8',
+    build: ([d, s, m]) => prism(makeShape(polyPts(6, hexR(s)), [circlePts(d / 2, 32)]), m),
+    label: (sz) => `Écrou H bas ${sz}`,
+  },
+  {
     id: 'iso7040', cat: 'Visserie', name: 'Écrou frein à bague nylon', std: 'ISO 7040',
     cols: ['d', 's', 'h'],
-    sizes: { M3: [3, 5.5, 4], M4: [4, 7, 5], M5: [5, 8, 5], M6: [6, 10, 6], M8: [8, 13, 8], M10: [10, 16, 10], M12: [12, 18, 12], M16: [16, 24, 16], M20: [20, 30, 20] },
+    sizes: { M3: [3, 5.5, 4.5], M4: [4, 7, 6], M5: [5, 8, 6.8], M6: [6, 10, 8], M8: [8, 13, 9.5], M10: [10, 16, 11.5], M12: [12, 18, 14], M16: [16, 24, 18], M20: [20, 30, 22], M24: [24, 36, 26] },
     extra: [], defSize: 'M8',
     build: ([d, s, h]) => merge([
       prism(makeShape(polyPts(6, hexR(s)), [circlePts(d / 2, 32)]), h * 0.72),
@@ -149,13 +184,13 @@ const families = [
   // ------------------------------------------------------------------ GUIDAGE
   ...[['6000', 'Roulement à billes série 60', {
     '6000': [10, 26, 8], '6001': [12, 28, 8], '6002': [15, 32, 9], '6003': [17, 35, 10], '6004': [20, 42, 12], '6005': [25, 47, 12],
-    '6006': [30, 55, 13], '6007': [35, 62, 14], '6008': [40, 68, 15], '6009': [45, 75, 16], '6010': [50, 80, 16],
+    '6006': [30, 55, 13], '6007': [35, 62, 14], '6008': [40, 68, 15], '6009': [45, 75, 16], '6010': [50, 80, 16], '6011': [55, 90, 18], '6012': [60, 95, 18],
   }, '6004'], ['6200', 'Roulement à billes série 62', {
     '6200': [10, 30, 9], '6201': [12, 32, 10], '6202': [15, 35, 11], '6203': [17, 40, 12], '6204': [20, 47, 14], '6205': [25, 52, 15],
-    '6206': [30, 62, 16], '6207': [35, 72, 17], '6208': [40, 80, 18], '6209': [45, 85, 19], '6210': [50, 90, 20],
+    '6206': [30, 62, 16], '6207': [35, 72, 17], '6208': [40, 80, 18], '6209': [45, 85, 19], '6210': [50, 90, 20], '6211': [55, 100, 21], '6212': [60, 110, 22],
   }, '6204'], ['6300', 'Roulement à billes série 63', {
     '6300': [10, 35, 11], '6301': [12, 37, 12], '6302': [15, 42, 13], '6303': [17, 47, 14], '6304': [20, 52, 15], '6305': [25, 62, 17],
-    '6306': [30, 72, 19], '6307': [35, 80, 21], '6308': [40, 90, 23],
+    '6306': [30, 72, 19], '6307': [35, 80, 21], '6308': [40, 90, 23], '6309': [45, 100, 25], '6310': [50, 110, 27],
   }, '6304'], ['mini', 'Roulement miniature', {
     '623': [3, 10, 4], '624': [4, 13, 5], '625': [5, 16, 5], '626': [6, 19, 6], '608': [8, 22, 7], '688': [8, 16, 5], '609': [9, 24, 7],
   }, '608']].map(([id, name, sizes, def]) => ({
@@ -174,7 +209,7 @@ const families = [
   },
   {
     id: 'iso8752', cat: 'Guidage', name: 'Goupille élastique', std: 'ISO 8752',
-    cols: ['d', 's'], sizes: { 'Ø2': [2, 0.4], 'Ø3': [3, 0.6], 'Ø4': [4, 0.8], 'Ø5': [5, 1], 'Ø6': [6, 1.2], 'Ø8': [8, 1.5], 'Ø10': [10, 2] },
+    cols: ['d', 's'], sizes: { 'Ø2': [2, 0.4], 'Ø3': [3, 0.6], 'Ø4': [4, 0.8], 'Ø5': [5, 1], 'Ø6': [6, 1.2], 'Ø8': [8, 1.5], 'Ø10': [10, 2], 'Ø12': [12, 2.5] },
     extra: [L(20)], defSize: 'Ø6',
     build: ([d, s], p) => {
       const g = 0.25, R = d / 2, r = R - s;
@@ -186,7 +221,7 @@ const families = [
   },
   // ------------------------------------------------------------------ TRANSMISSION
   {
-    id: 'gear', cat: 'Transmission', name: 'Engrenage droit (denture en développante)', std: 'ISO 53',
+    id: 'gear', cat: 'Transmission', name: 'Engrenage droit (denture en développante)', std: 'ISO 53', kw: 'roue dentée',
     cols: ['m'], sizes: { 'm0.5': [0.5], 'm0.8': [0.8], 'm1': [1], 'm1.25': [1.25], 'm1.5': [1.5], 'm2': [2], 'm2.5': [2.5], 'm3': [3], 'm4': [4], 'm5': [5] },
     extra: [
       { k: 'z', label: 'Nombre de dents', def: 24, min: 6, step: 1, unit: '' },
@@ -200,8 +235,8 @@ const families = [
     label: (sz, p) => `Pignon ${sz} Z${p.z}`,
   },
   {
-    id: 'din6885', cat: 'Transmission', name: 'Clavette parallèle forme A', std: 'DIN 6885',
-    cols: ['b', 'h'], sizes: { '4x4': [4, 4], '5x5': [5, 5], '6x6': [6, 6], '8x7': [8, 7], '10x8': [10, 8], '12x8': [12, 8], '14x9': [14, 9], '16x10': [16, 10] },
+    id: 'din6885', cat: 'Transmission', name: 'Clavette parallèle forme A', std: 'DIN 6885', kw: 'ISO 773',
+    cols: ['b', 'h'], sizes: { '4x4': [4, 4], '5x5': [5, 5], '6x6': [6, 6], '8x7': [8, 7], '10x8': [10, 8], '12x8': [12, 8], '14x9': [14, 9], '16x10': [16, 10], '18x11': [18, 11], '20x12': [20, 12], '22x14': [22, 14] },
     extra: [L(25)], defSize: '8x7',
     build: ([b, h], p) => prism(makeShape(slotPts(Math.max(0.01, p.L - b), b)), h),
     label: (sz, p) => `Clavette ${sz}x${p.L}`,
@@ -221,25 +256,27 @@ const families = [
   ...[['ipe', 'Poutrelle IPE', 'EN 10365', {
     80: [80, 46, 3.8, 5.2, 5], 100: [100, 55, 4.1, 5.7, 7], 120: [120, 64, 4.4, 6.3, 7], 140: [140, 73, 4.7, 6.9, 7], 160: [160, 82, 5, 7.4, 9],
     180: [180, 91, 5.3, 8, 9], 200: [200, 100, 5.6, 8.5, 12], 220: [220, 110, 5.9, 9.2, 12], 240: [240, 120, 6.2, 9.8, 15], 270: [270, 135, 6.6, 10.2, 15], 300: [300, 150, 7.1, 10.7, 15],
+    330: [330, 160, 7.5, 11.5, 18], 360: [360, 170, 8, 12.7, 18], 400: [400, 180, 8.6, 13.5, 21],
   }, '120'], ['hea', 'Poutrelle HEA', 'EN 10365', {
     100: [96, 100, 5, 8, 12], 120: [114, 120, 5, 8, 12], 140: [133, 140, 5.5, 8.5, 12], 160: [152, 160, 6, 9, 15], 180: [171, 180, 6, 9.5, 15],
-    200: [190, 200, 6.5, 10, 18], 220: [210, 220, 7, 11, 18], 240: [230, 240, 7.5, 12, 21], 260: [250, 260, 7.5, 12.5, 24], 300: [290, 300, 8.5, 14, 27],
+    200: [190, 200, 6.5, 10, 18], 220: [210, 220, 7, 11, 18], 240: [230, 240, 7.5, 12, 21], 260: [250, 260, 7.5, 12.5, 24], 280: [270, 280, 8, 13, 24], 300: [290, 300, 8.5, 14, 27],
   }, '160'], ['heb', 'Poutrelle HEB', 'EN 10365', {
     100: [100, 100, 6, 10, 12], 120: [120, 120, 6.5, 11, 12], 140: [140, 140, 7, 12, 12], 160: [160, 160, 8, 13, 15], 180: [180, 180, 8.5, 14, 15],
-    200: [200, 200, 9, 15, 18], 220: [220, 220, 9.5, 16, 18], 240: [240, 240, 10, 17, 21],
+    200: [200, 200, 9, 15, 18], 220: [220, 220, 9.5, 16, 18], 240: [240, 240, 10, 17, 21], 260: [260, 260, 10, 17.5, 24],
+    280: [280, 280, 10.5, 18, 24], 300: [300, 300, 11, 19, 27],
   }, '160']].map(([id, name, std, sizes, def]) => ({
     id, cat: 'Profilés acier', name, std, cols: ['h', 'b', 'tw', 'tf', 'r'],
     sizes: Object.fromEntries(Object.entries(sizes).map(([k, v]) => [id.toUpperCase() + ' ' + k, v])), defSize: id.toUpperCase() + ' ' + def,
     extra: [LEN(1000), AXIS],
-    build: (s, p) => orientAxis(prism(makeShape(iBeamPts(...s)), p.L), p.axis),
+    build: (s, p) => profAxis(prism(makeShape(iBeamPts(...s)), p.L), p.axis),
     label: (sz, p) => `${sz} L${p.L}`,
   })),
   {
     id: 'upn', cat: 'Profilés acier', name: 'Profilé en U (UPN)', std: 'DIN 1026',
     cols: ['h', 'b', 'tw', 'tf'],
-    sizes: { 'UPN 50': [50, 38, 5, 7], 'UPN 65': [65, 42, 5.5, 7.5], 'UPN 80': [80, 45, 6, 8], 'UPN 100': [100, 50, 6, 8.5], 'UPN 120': [120, 55, 7, 9], 'UPN 140': [140, 60, 7, 10], 'UPN 160': [160, 65, 7.5, 10.5], 'UPN 180': [180, 70, 8, 11], 'UPN 200': [200, 75, 8.5, 11.5] },
+    sizes: { 'UPN 50': [50, 38, 5, 7], 'UPN 65': [65, 42, 5.5, 7.5], 'UPN 80': [80, 45, 6, 8], 'UPN 100': [100, 50, 6, 8.5], 'UPN 120': [120, 55, 7, 9], 'UPN 140': [140, 60, 7, 10], 'UPN 160': [160, 65, 7.5, 10.5], 'UPN 180': [180, 70, 8, 11], 'UPN 200': [200, 75, 8.5, 11.5], 'UPN 220': [220, 80, 9, 12.5], 'UPN 240': [240, 85, 9.5, 13] },
     extra: [LEN(1000), AXIS], defSize: 'UPN 100',
-    build: ([h, b, tw, tf], p) => orientAxis(prism(makeShape([[0, -h / 2], [b, -h / 2], [b, -h / 2 + tf], [tw, -h / 2 + tf], [tw, h / 2 - tf], [b, h / 2 - tf], [b, h / 2], [0, h / 2]]), p.L), p.axis),
+    build: ([h, b, tw, tf], p) => profAxis(prism(makeShape([[0, -h / 2], [b, -h / 2], [b, -h / 2 + tf], [tw, -h / 2 + tf], [tw, h / 2 - tf], [b, h / 2 - tf], [b, h / 2], [0, h / 2]]), p.L), p.axis),
     label: (sz, p) => `${sz} L${p.L}`,
   },
   {
@@ -247,7 +284,7 @@ const families = [
     cols: ['a', 't'],
     sizes: { 'L 20x3': [20, 3], 'L 25x3': [25, 3], 'L 30x3': [30, 3], 'L 40x4': [40, 4], 'L 50x5': [50, 5], 'L 60x6': [60, 6], 'L 70x7': [70, 7], 'L 80x8': [80, 8], 'L 100x10': [100, 10] },
     extra: [LEN(1000), AXIS], defSize: 'L 40x4',
-    build: ([a, t], p) => orientAxis(prism(makeShape([[0, 0], [a, 0], [a, t], [t, t], [t, a], [0, a]]), p.L), p.axis),
+    build: ([a, t], p) => profAxis(prism(makeShape([[0, 0], [a, 0], [a, t], [t, t], [t, a], [0, a]]), p.L), p.axis),
     label: (sz, p) => `Cornière ${sz} L${p.L}`,
   },
   {
@@ -255,7 +292,7 @@ const families = [
     cols: ['a', 'b', 't'],
     sizes: { '20x20x2': [20, 20, 2], '25x25x2': [25, 25, 2], '30x30x2': [30, 30, 2], '40x40x2': [40, 40, 2], '40x40x3': [40, 40, 3], '50x50x3': [50, 50, 3], '60x60x3': [60, 60, 3], '80x80x4': [80, 80, 4], '100x100x4': [100, 100, 4], '40x20x2': [40, 20, 2], '50x30x3': [50, 30, 3], '60x40x3': [60, 40, 3], '80x40x3': [80, 40, 3], '100x50x4': [100, 50, 4] },
     extra: [LEN(1000), AXIS], defSize: '40x40x2',
-    build: ([a, b, t], p) => orientAxis(prism(makeShape(roundRectPts(a, b, 2 * t), [roundRectPts(a - 2 * t, b - 2 * t, t).reverse()]), p.L), p.axis),
+    build: ([a, b, t], p) => profAxis(prism(makeShape(roundRectPts(a, b, 2 * t), [roundRectPts(a - 2 * t, b - 2 * t, t).reverse()]), p.L), p.axis),
     label: (sz, p) => `Tube ${sz} L${p.L}`,
   },
   {
@@ -263,7 +300,7 @@ const families = [
     cols: ['D', 't'],
     sizes: { '21.3x2.3': [21.3, 2.3], '26.9x2.3': [26.9, 2.3], '33.7x2.6': [33.7, 2.6], '42.4x2.6': [42.4, 2.6], '48.3x2.9': [48.3, 2.9], '60.3x2.9': [60.3, 2.9], '76.1x2.9': [76.1, 2.9], '88.9x3.2': [88.9, 3.2] },
     extra: [LEN(1000), AXIS], defSize: '42.4x2.6',
-    build: ([D, t], p) => orientAxis(prism(makeShape(circlePts(D / 2, 64), [circlePts(D / 2 - t, 64)]), p.L), p.axis),
+    build: ([D, t], p) => profAxis(prism(makeShape(circlePts(D / 2, 64), [circlePts(D / 2 - t, 64)]), p.L), p.axis),
     label: (sz, p) => `Tube Ø${sz} L${p.L}`,
   },
   {
@@ -271,7 +308,7 @@ const families = [
     cols: ['b', 't'],
     sizes: { '20x3': [20, 3], '20x5': [20, 5], '30x5': [30, 5], '40x5': [40, 5], '40x8': [40, 8], '50x5': [50, 5], '50x10': [50, 10], '60x8': [60, 8], '80x10': [80, 10], '100x10': [100, 10] },
     extra: [LEN(500), AXIS], defSize: '40x5',
-    build: ([b, t], p) => orientAxis(prism(makeShape(roundRectPts(b, t, 0)), p.L), p.axis),
+    build: ([b, t], p) => profAxis(prism(makeShape(roundRectPts(b, t, 0)), p.L), p.axis),
     label: (sz, p) => `Plat ${sz} L${p.L}`,
   },
   {
@@ -279,7 +316,7 @@ const families = [
     cols: ['d'],
     sizes: Object.fromEntries([6, 8, 10, 12, 16, 20, 25, 30, 40, 50, 60, 80].map((d) => ['Ø' + d, [d]])),
     extra: [LEN(500), AXIS], defSize: 'Ø20',
-    build: ([d], p) => orientAxis(cyl(d / 2, p.L, 0, 48), p.axis),
+    build: ([d], p) => profAxis(cyl(d / 2, p.L, 0, 48), p.axis),
     label: (sz, p) => `Rond ${sz} L${p.L}`,
   },
   // ------------------------------------------------------------------ PROFILÉS ALU
@@ -292,7 +329,7 @@ const families = [
       '40x80 rainure 8': [40, 8.2, 4.3, 20, 10, 7, 10.5],
     },
     extra: [LEN(500), AXIS], defSize: '40x40 rainure 8',
-    build: (s, p) => orientAxis(prism(aluProfile(s, p.size), p.L), p.axis),
+    build: (s, p) => profAxis(prism(aluProfile(s, p.size), p.L), p.axis),
     label: (sz, p) => `Profilé alu ${sz.split(' ')[0]} L${p.L}`,
   },
 ];
@@ -300,10 +337,12 @@ const families = [
 
 // ------------------------------------------------------------------ TUYAUTERIE / CHAUDRONNERIE
 const PIPE = { DN15: [21.3, 2], DN20: [26.9, 2.3], DN25: [33.7, 2.6], DN32: [42.4, 2.6], DN40: [48.3, 2.6], DN50: [60.3, 2.9], DN65: [76.1, 2.9], DN80: [88.9, 3.2], DN100: [114.3, 3.6], DN125: [139.7, 4], DN150: [168.3, 4.5], DN200: [219.1, 6.3], DN250: [273, 6.3], DN300: [323.9, 7.1] };
+// Rayon de cintrage (axe) des coudes type 3D, EN 10253-2 (identique au « long radius » ASME B16.9)
+const ELBOW_3D = { DN25: 38, DN32: 48, DN40: 57, DN50: 76, DN65: 95, DN80: 114, DN100: 152, DN125: 190, DN150: 229, DN200: 305, DN250: 381, DN300: 457 };
 families.push(
   {
     id: 'en1092', cat: 'Tuyauterie / chaudronnerie', name: 'Bride plate à souder PN16 (type 01)', std: 'EN 1092-1',
-    cols: ['d1', 'D', 'K', 'n', 'L', 'C'],
+    cols: ['d1', 'D', 'K', 'nb trous', 'Ø trous', 'C'],
     sizes: {
       DN15: [21.3, 95, 65, 4, 14, 14], DN20: [26.9, 105, 75, 4, 14, 16], DN25: [33.7, 115, 85, 4, 14, 16], DN32: [42.4, 140, 100, 4, 18, 16],
       DN40: [48.3, 150, 110, 4, 18, 16], DN50: [60.3, 165, 125, 4, 18, 18], DN65: [76.1, 185, 145, 8, 18, 18], DN80: [88.9, 200, 160, 8, 18, 20],
@@ -319,17 +358,17 @@ families.push(
     label: (sz) => `Bride plate ${sz} PN16`,
   },
   {
-    id: 'en10253', cat: 'Tuyauterie / chaudronnerie', name: 'Coude à souder 3D (rayon 1,5 D)', std: 'EN 10253',
-    cols: ['De', 'e'], sizes: Object.fromEntries(Object.entries(PIPE).filter(([k]) => +k.slice(2) >= 25)), defSize: 'DN100',
+    id: 'en10253', cat: 'Tuyauterie / chaudronnerie', name: 'Coude à souder type 3D (R ≈ 1,5 × DN)', std: 'EN 10253',
+    cols: ['De', 'e', 'R'], sizes: Object.fromEntries(Object.entries(PIPE).filter(([k]) => ELBOW_3D[k]).map(([k, v]) => [k, [...v, ELBOW_3D[k]]])), defSize: 'DN100',
     extra: [{ k: 'A', label: 'Angle', def: 90, unit: '°', options: [45, 90, 180] }],
-    build: ([De, e], p) => elbowSolid({ D: De, e, ref: 'Extérieur', R: Math.round(1.5 * De), A: p.A, N: 24 }, 48),
+    build: ([De, e, R], p) => elbowSolid({ D: De, e, ref: 'Extérieur', R, A: p.A, N: 24 }, 48),
     label: (sz, p) => `Coude ${p.A}° ${sz}`,
   },
   {
     id: 'tube10220', cat: 'Tuyauterie / chaudronnerie', name: 'Tube acier soudé / sans soudure', std: 'EN 10220',
     cols: ['De', 'e'], sizes: PIPE, defSize: 'DN100',
     extra: [{ k: 'L', label: 'Longueur', def: 1000, unit: 'mm', min: 1 }, { k: 'axis', label: 'Orientation', def: 'Z', options: ['X', 'Y', 'Z'] }],
-    build: ([De, e], p) => orientAxis(prism(makeShape(circlePts(De / 2, 64), [circlePts(De / 2 - e, 64)]), p.L), p.axis),
+    build: ([De, e], p) => profAxis(prism(makeShape(circlePts(De / 2, 64), [circlePts(De / 2 - e, 64)]), p.L), p.axis),
     label: (sz, p) => `Tube ${sz} L${p.L}`,
   },
   {
@@ -362,7 +401,7 @@ function headSolid(De, s, h1, kR, kr) {
 // ------------------------------------------------------------------ FLUIDES / MOTORISATION
 families.push(
   {
-    id: 'iso15552', cat: 'Pneumatique / motorisation', name: 'Vérin pneumatique double effet (encombrement)', std: 'ISO 15552',
+    id: 'iso15552', cat: 'Pneumatique / motorisation', name: 'Vérin pneumatique double effet (encombrement)', std: 'ISO 15552', kw: 'ISO 6431 vérin',
     cols: ['alésage', 'tige', 'carré', 'corps'],
     sizes: { 'Ø32': [32, 12, 45, 94], 'Ø40': [40, 16, 52, 105], 'Ø50': [50, 20, 64, 106], 'Ø63': [63, 20, 75, 121], 'Ø80': [80, 25, 93, 128], 'Ø100': [100, 25, 110, 138], 'Ø125': [125, 32, 134, 160] },
     extra: [{ k: 'course', label: 'Course', def: 100, unit: 'mm', min: 1 }, { k: 'sortie', label: 'Tige sortie (0 à 1)', def: 0.5, unit: '', min: 0, step: 0.1 }],
@@ -380,7 +419,7 @@ families.push(
     label: (sz, p) => `Vérin ${sz} course ${p.course}`,
   },
   {
-    id: 'iec', cat: 'Pneumatique / motorisation', name: 'Moteur électrique IEC B3 à pattes (encombrement)', std: 'IEC 60072',
+    id: 'iec', cat: 'Pneumatique / motorisation', name: 'Moteur électrique IEC B3 à pattes (encombrement)', std: 'IEC 60072', kw: 'asynchrone',
     cols: ['H', 'D', 'E', 'Ø carc.', 'L carc.', 'A', 'B'],
     sizes: {
       'IEC 63': [63, 11, 23, 120, 200, 100, 80], 'IEC 71': [71, 14, 30, 138, 230, 112, 90], 'IEC 80': [80, 19, 40, 156, 270, 125, 100],

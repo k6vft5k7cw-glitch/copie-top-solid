@@ -782,17 +782,29 @@ class App {
   renderLibList(q) {
     const list = $('#liblist');
     list.innerHTML = '';
-    const norm = (s) => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
-    const terms = norm(q).split(/\s+/).filter(Boolean);
+    // minuscules, sans accents, « × » unifié ; espaces et tirets ignorés (« IPE200 » = « IPE 200 »)
+    const norm = (s) => String(s).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/×/g, 'x');
+    const flat = (s) => norm(s).replace(/[\s\-_]+/g, '');
+    // « M10x30 » → « m10 », « 6205-2RS » → « 6205 »
+    const terms = norm(q).replace(/\b(m\d+(?:[.,]\d+)?)x\d+\b/g, '$1').replace(/-?\b2rs\b|-?\b2z\b/g, '').split(/\s+/).map(flat).filter(Boolean);
+    // un terme finissant par un chiffre (« m10 », « 200 ») doit correspondre à un nombre entier de la taille : « m10 » ne trouve pas « M100 »
+    const hit = (fs, t) => {
+      if (!/\d$/.test(t)) return fs.includes(t);
+      for (let k = fs.indexOf(t); k >= 0; k = fs.indexOf(t, k + 1)) if (!/[\d.]/.test(fs[k - 1] || '') && !/[\d.]/.test(fs[k + t.length] || '')) return true;
+      return false;
+    };
     for (const cat of CATEGORIES) {
       const fams = LIBRARY.filter((f) => f.cat === cat);
       const blocks = [];
       for (const f of fams) {
-        const text = norm(`${f.name} ${f.std} ${f.cat}`);
+        let lbl = '';
+        try { lbl = f.label(f.defSize, partDefaults(f, f.defSize)); } catch { /* rien */ }
+        const text = norm(`${f.name} ${f.std} ${f.cat} ${lbl.replace(/\s\S*\d\S*/g, '')} ${f.kw || ''}`).replace(/[\s_]+/g, '');
         let sizes = Object.keys(f.sizes);
         if (terms.length) {
-          const famMatch = terms.every((t) => text.includes(t));
-          const sizeMatch = sizes.filter((s) => terms.some((t) => norm(s).includes(t)) && terms.every((t) => text.includes(t) || norm(s).includes(t)));
+          const inText = (t) => hit(text, t) || hit(text.replace(/-/g, ''), t);
+          const famMatch = terms.every(inText);
+          const sizeMatch = sizes.filter((s) => terms.some((t) => hit(flat(s), t)) && terms.every((t) => inText(t) || hit(flat(s), t)));
           if (!famMatch && !sizeMatch.length) continue;
           if (!famMatch) sizes = sizeMatch;
         }
@@ -852,7 +864,7 @@ class App {
         else ps.append(this.numField(x.label, o.params[x.k], (v) => set(() => { o.params[x.k] = Math.max(x.min ?? 0.01, x.step === 1 ? Math.round(v) : v); o.name = ''; }), x.unit, 'p.' + x.k, x.options));
       }
       const s = fam.sizes[o.params.size];
-      ps.append(E('div', { class: 'info', style: 'margin-top:6px' }, ...fam.cols.flatMap((c, i) => [E('span', {}, c), E('b', {}, fmt(s[i]) + (c === 'm' || c === 'z' ? '' : ' mm'))])));
+      ps.append(E('div', { class: 'info', style: 'margin-top:6px' }, ...fam.cols.flatMap((c, i) => [E('span', {}, c), E('b', {}, fmt(s[i]) + (/^(nb|z$)/.test(c) ? '' : ' mm'))])));
     } else if (o.type === 'sheet') {
       const def = SHEET[o.params.kind];
       if (def.help) ps.append(E('div', { class: 'note', style: 'margin-bottom:8px' }, def.help));
