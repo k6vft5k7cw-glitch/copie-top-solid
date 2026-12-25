@@ -142,11 +142,31 @@ class App {
     this.autosave();
   }
   autosave() {
+    // Les corps importés volumineux ne tiennent pas dans le stockage du navigateur : on garde alors
+    // au moins le reste du projet (sans ces corps) plutôt qu'une ancienne version.
+    const meta = { name: this.docName };
     try {
-      const s = this.model.toFile();
-      if (s.length < 4.5e6) localStorage.setItem('formacad.autosave', s);
-    } catch { /* stockage plein ou indisponible */ }
+      let txt = this.model.toFile(meta, { blobBudget: 4e6 });
+      let partial = this.model.lastOmitted > 0;
+      try { localStorage.setItem('formacad.autosave', txt); } catch {
+        // stockage plein : réessayer sans aucun corps importé
+        txt = this.model.toFile(meta, { blobBudget: 0 });
+        partial = partial || this.model.lastOmitted > 0;
+        localStorage.setItem('formacad.autosave', txt);
+      }
+      this.autosaveOk = !partial;
+    } catch {
+      this.autosaveOk = false;
+      try { localStorage.removeItem('formacad.autosave'); } catch { /* stockage indisponible */ }
+    }
+    if (!this.autosaveOk && !this.autosaveWarned && this.model.objects.length) {
+      this.autosaveWarned = true;
+      this.toast('Projet trop volumineux pour la sauvegarde automatique complète (corps importés) : pensez à l\'enregistrer (Ctrl+S)');
+    }
   }
+  /** Vrai si le projet a changé depuis le dernier enregistrement / ouverture */
+  isDirty() { return this.model.objects.length > 0 && this.model.snapshot() !== this.savedSnap; }
+  markSaved() { this.savedSnap = this.model.snapshot(); }
 
   // ================================================================ interface
   setupUI() {
@@ -454,8 +474,14 @@ class App {
 
     window.addEventListener('keydown', (e) => this.onKey(e));
     $('#fileInput').addEventListener('change', (e) => { const f = [...e.target.files]; e.target.value = ''; this.handleFiles(f); });
-    window.addEventListener('dragover', (e) => e.preventDefault());
-    window.addEventListener('drop', (e) => { e.preventDefault(); this.handleFiles([...(e.dataTransfer?.files || [])]); });
+    const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+    window.addEventListener('dragover', (e) => { e.preventDefault(); if (hasFiles(e)) document.body.classList.add('dragfile'); });
+    window.addEventListener('dragleave', (e) => { if (!e.relatedTarget) document.body.classList.remove('dragfile'); });
+    window.addEventListener('drop', (e) => { e.preventDefault(); document.body.classList.remove('dragfile'); this.handleFiles([...(e.dataTransfer?.files || [])]); });
+    window.addEventListener('beforeunload', (e) => {
+      // la sauvegarde automatique couvre le cas général ; on prévient seulement si elle n'a pas pu tout garder
+      if (this.autosaveOk === false && this.isDirty()) { e.preventDefault(); e.returnValue = ''; }
+    });
     this.viewer.onFrame = () => this.onFrame();
     $('#modal').addEventListener('pointerdown', (e) => { if (e.target.id === 'modal') this.closeModal(); });
   }
@@ -1164,11 +1190,15 @@ class App {
 
   restoreAutosave() {
     try {
-      this.model.fromFile(localStorage.getItem('formacad.autosave'));
+      const meta = this.model.fromFile(localStorage.getItem('formacad.autosave'));
+      if (meta.name) this.docName = meta.name;
       this.selection = [];
+      this.undoStack = [];
       this.commit(false);
+      this.markSaved();
       this.refresh();
       this.setStdView('iso');
+      if (meta.missing) this.toast(`${meta.missing} corps importé(s) trop volumineux n'ont pas été conservés par la sauvegarde automatique : réimportez-les ou ouvrez votre fichier .fcad`, true);
     } catch (e) { this.toast('Impossible de restaurer : ' + e.message, true); }
   }
 
@@ -2972,7 +3002,7 @@ class App {
 
   // ================================================================ fichiers
   newProject() {
-    if (this.model.objects.length && !confirm('Créer un nouveau projet ? Les modifications non enregistrées seront perdues.')) return;
+    if (this.isDirty() && !confirm('Créer un nouveau projet ? Les modifications non enregistrées seront perdues.')) return;
     if (this.mode !== 'normal') this.cancelMode();
     this.model.reset();
     this.model.blobs.clear();
@@ -2981,12 +3011,25 @@ class App {
     this.docName = 'Sans titre';
     this.undoStack = [];
     this.commit();
+    this.markSaved();
     this.refresh();
   }
 
   saveProject() {
-    download(this.model.toFile(), safeName(this.docName) + '.fcad', 'application/json');
+    if (this.mode === 'sketch') this.exitSketch(true);
+    download(this.model.toFile({ name: this.docName }), safeName(this.docName) + '.fcad', 'application/json');
+    this.markSaved();
     this.toast('Projet enregistré (fichier .fcad)');
+  }
+
+  /** Indicateur d'attente (les gros STEP bloquent la page pendant la lecture) */
+  busy(msg) {
+    let b = $('#busy');
+    if (!msg) { b?.remove(); return Promise.resolve(); }
+    if (!b) { b = E('div', { id: 'busy' }); document.body.append(b); }
+    b.innerHTML = `<div><span class="spin"></span>${msg}</div>`;
+    // laisser le navigateur afficher l'indicateur avant le calcul
+    return new Promise((r) => requestAnimationFrame(() => setTimeout(r, 30)));
   }
 
   openFile(accept) {
@@ -3001,20 +3044,37 @@ class App {
       const ext = f.name.split('.').pop().toLowerCase();
       try {
         if (ext === 'fcad' || ext === 'json') {
+          const txt = await f.text();
+          if (this.isDirty() && !confirm(`Ouvrir « ${f.name} » ? Les modifications non enregistrées du projet actuel seront perdues.`)) continue;
           if (this.mode !== 'normal') this.cancelMode();
-          this.model.fromFile(await f.text());
-          this.docName = f.name.replace(/\.[^.]+$/, '');
-          this.selection = [];
-          this.undoStack = [];
-          this.commit();
-          this.refresh();
-          this.setStdView('iso');
-          this.toast('Projet ouvert : ' + f.name);
+          const prev = this.model.toFile(), prevName = this.docName;
+          try {
+            const meta = this.model.fromFile(txt);
+            this.docName = meta.name || f.name.replace(/\.fcad\.json$|\.[^.]+$/i, '');
+            this.selection = [];
+            this.undoStack = [];
+            this.commit();
+            this.markSaved();
+            this.refresh();
+            this.setStdView('iso');
+            this.toast('Projet ouvert : ' + f.name);
+            if (meta.missing) this.toast(`${meta.missing} corps importé(s) absent(s) du fichier`, true);
+            if (meta.newer) this.toast('Projet créé avec une version plus récente de FormaCAD : certains éléments peuvent manquer', true);
+          } catch (e) {
+            // revenir au projet précédent plutôt que de laisser un document à moitié chargé
+            this.model.fromFile(prev);
+            this.docName = prevName;
+            this.undoStack = [];
+            this.commit(false);
+            this.refresh();
+            throw e;
+          }
           continue;
         }
         this.setHint('⏳ Import de ' + f.name + '…');
-        if (/^(step|stp|iges|igs|brep|brp)$/.test(ext)) this.toast('Lecture du fichier ' + ext.toUpperCase() + ' (noyau OpenCascade)…');
-        const r = await importFile(f);
+        if (/^(step|stp|iges|igs|brep|brp)$/.test(ext) || f.size > 5e6) await this.busy(`Lecture de ${f.name} (${f.size > 1e6 ? (f.size / 1e6).toFixed(1).replace('.', ',') + ' Mo' : Math.ceil(f.size / 1e3) + ' ko'})…<small>${/^(step|stp|iges|igs|brep|brp)$/.test(ext) ? 'Conversion du modèle exact en facettes (noyau OpenCascade). Cela peut prendre quelques secondes.' : 'Patientez…'}</small>`);
+        let r;
+        try { r = await importFile(f); } finally { await this.busy(null); }
         if (r.sketch) {
           if (this.mode === 'sketch') {
             this.editor.obj.params.entities.push(...r.sketch);
@@ -3027,7 +3087,8 @@ class App {
             this.refresh();
             this.setStdView('top');
           }
-          this.toast(`DXF importé comme esquisse (${r.sketch.length} éléments) : vous pouvez l'extruder`);
+          this.toast(`DXF importé comme esquisse (${r.sketch.length} élément${r.sketch.length > 1 ? 's' : ''}${r.unit ? ', unités : ' + r.unit : ''}) : vous pouvez l'extruder`);
+          if (r.skipped) this.toast('Éléments DXF ignorés (non gérés) : ' + r.skipped);
           continue;
         }
         const ids = [];
@@ -3041,11 +3102,12 @@ class App {
         this.selection = ids;
         this.refresh();
         this.fitView();
-        this.toast(`${f.name} importé`);
+        const tri = r.bodies.reduce((n, b) => n + b.position.length / 9, 0);
+        this.toast(`${f.name} importé : ${r.bodies.length > 1 ? r.bodies.length + ' corps, ' : ''}${fmt(tri, 0)} facettes${r.unit ? ' (unités du fichier : ' + r.unit + ', converties en mm)' : ''}`);
       } catch (e) {
         console.error(e);
         this.toast(`Échec de l'import de ${f.name} : ${e.message}`, true);
-        this.refresh();
+        try { this.refresh(); } catch { /* rien */ }
       }
     }
   }
@@ -3243,7 +3305,7 @@ class App {
 
   loadExample() {
     if (this.mode !== 'normal') this.cancelMode();
-    if (this.model.objects.length && !confirm('Remplacer le projet actuel par l\'exemple ?')) return;
+    if (this.isDirty() && !confirm('Remplacer le projet actuel par l\'exemple ? Les modifications non enregistrées seront perdues.')) return;
     this.model.reset();
     const M = this.model;
     const plate = M.add({ type: 'plate', name: 'Platine', params: { l: 160, w: 100, h: 20, r: 8, hd: 0, m: 12 }, material: 'Aluminium' });

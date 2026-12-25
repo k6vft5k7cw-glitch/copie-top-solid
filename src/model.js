@@ -331,27 +331,59 @@ export class Model {
   }
 
   // ------------------------------------------------------------ sérialisation projet
-  toFile() {
+  /** Sérialise le projet. blobBudget (octets) : n'inclure que les plus petits corps importés tenant dans ce budget */
+  toFile(meta = {}, { blobBudget = Infinity } = {}) {
     const blobs = {};
     const used = new Set(this.objects.filter((o) => o.type === 'mesh').map((o) => o.params.blob));
-    for (const [k, v] of this.blobs) {
-      if (!used.has(k)) continue;
+    const list = [...this.blobs].filter(([k]) => used.has(k)).map(([k, v]) => [k, v, ((v.position?.byteLength || 0) + (v.normal?.byteLength || 0)) * 1.34]);
+    if (blobBudget !== Infinity) list.sort((x, y) => x[2] - y[2]);
+    let total = 0;
+    this.lastOmitted = 0;
+    for (const [k, v, n] of list) {
+      if (total + n > blobBudget) { this.lastOmitted++; continue; }
+      total += n;
       blobs[k] = { position: f32ToB64(v.position) };
       if (v.normal) blobs[k].normal = f32ToB64(v.normal);
     }
-    return JSON.stringify({ app: 'FormaCAD', version: 1, objects: this.objects, nextId: this.nextId, blobs });
+    return JSON.stringify({ app: 'FormaCAD', version: 1, ...meta, objects: this.objects, nextId: this.nextId, blobs });
   }
 
+  /** Ouvre un projet ; renvoie les métadonnées (nom…). Le document n'est modifié que si tout le fichier est valide. */
   fromFile(txt) {
-    const d = JSON.parse(txt);
-    if (!d.objects) throw new Error('Fichier projet invalide');
-    this.objects = d.objects;
-    this.nextId = d.nextId || this.objects.reduce((m, o) => Math.max(m, o.id), 0) + 1;
-    this.blobs = new Map();
-    for (const [k, v] of Object.entries(d.blobs || {})) {
-      this.blobs.set(k, { position: b64ToF32(v.position), normal: v.normal ? b64ToF32(v.normal) : null });
+    let d;
+    try { d = JSON.parse(txt); } catch { throw new Error(String(txt || '').trim() ? 'fichier projet illisible (contenu JSON invalide ou tronqué)' : 'fichier vide'); }
+    if (!d || !Array.isArray(d.objects)) throw new Error('ce fichier n\'est pas un projet FormaCAD');
+    // compatibilité ascendante : champs absents des anciennes versions -> valeurs par défaut
+    const objects = [];
+    let maxId = 0;
+    for (const o of d.objects) {
+      if (!o || typeof o !== 'object' || typeof o.type !== 'string') continue;
+      const v3 = (a) => (Array.isArray(a) && a.length === 3 && a.every((x) => Number.isFinite(+x)) ? a.map(Number) : [0, 0, 0]);
+      const params = o.params && typeof o.params === 'object' ? o.params : {};
+      if (BASIC[o.type]) for (const q of BASIC[o.type].params) if (params[q.k] == null && q.def != null) params[q.k] = q.def;
+      if (o.type === 'sketch' && !Array.isArray(params.entities)) params.entities = [];
+      if (o.type === 'extrude') { if (!Number.isFinite(params.h)) params.h = 20; if (!params.dir) params.dir = 'Normale'; }
+      if (o.type === 'revolve' && !Number.isFinite(params.angle)) params.angle = 360;
+      objects.push({
+        ...o, id: Number.isFinite(o.id) ? o.id : null, name: o.name || '', params, pos: v3(o.pos), rot: v3(o.rot),
+        material: o.material || 'Acier', color: o.color || null, visible: o.visible !== false, parent: o.parent ?? null, role: o.role ?? null,
+      });
     }
+    for (const o of objects) if (o.id != null) maxId = Math.max(maxId, o.id);
+    for (const o of objects) if (o.id == null) o.id = ++maxId;
+    const ids = new Set(objects.map((o) => o.id));
+    for (const o of objects) if (o.parent != null && (!ids.has(o.parent) || o.parent === o.id)) { o.parent = null; o.role = null; }
+    const blobs = new Map();
+    for (const [k, v] of Object.entries(d.blobs || {})) {
+      try { blobs.set(k, { position: b64ToF32(v.position), normal: v.normal ? b64ToF32(v.normal) : null }); } catch { /* corps illisible : ignoré */ }
+    }
+    this.objects = objects;
+    this.nextId = Math.max(Number.isFinite(d.nextId) ? d.nextId : 0, maxId + 1);
+    this.blobs = blobs;
     this.cache.clear();
+    this.errors.clear();
+    const missing = objects.filter((o) => o.type === 'mesh' && !blobs.has(o.params.blob)).length;
+    return { name: typeof d.name === 'string' ? d.name : null, missing, newer: (d.version || 1) > 1 };
   }
 }
 
