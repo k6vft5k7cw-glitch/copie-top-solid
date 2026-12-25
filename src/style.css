@@ -248,6 +248,8 @@ main { flex: 1; display: flex; min-height: 0; }
 .calc-tabs button { border: 0; background: none; padding: 8px 12px; cursor: pointer; font-weight: 600; color: var(--muted); border-bottom: 2px solid transparent; }
 .calc-tabs button.on { color: var(--accent); border-bottom-color: var(--accent); }
 .calc-out { margin-top: 10px; }
+.calc-dlg .field .unit { width: 44px; }
+.calc-dlg .field input.bad { border-color: var(--warn); background: #fdecea; }
 .chips { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0; }
 .tbl { border-collapse: collapse; width: 100%; font-size: 12.5px; margin: 6px 0; }
 .tbl th { text-align: left; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--line); padding: 4px 6px; }
