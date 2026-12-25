@@ -27,6 +27,7 @@ const E = (tag, props = {}, ...kids) => {
     else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? '' : v);
   }
   for (const c of kids.flat()) if (c != null && c !== false) e.append(c.nodeType ? c : document.createTextNode(c));
+  if (tag === 'button' && props?.title && !props['aria-label'] && !e.textContent.trim()) e.setAttribute('aria-label', props.title);
   return e;
 };
 const fmt = (v, d = 2) => (Math.round(v * 10 ** d) / 10 ** d).toLocaleString('fr-FR', { maximumFractionDigits: d });
@@ -180,14 +181,116 @@ class App {
     });
     this.renderLibrary();
     this.renderRibbon();
+    this.setupMobile();
+  }
+
+  // ================================================================ téléphone et tablette
+  setupMobile() {
+    const root = document.documentElement;
+    const mq = matchMedia('(max-width: 900px), (max-height: 520px)');
+    const nav = E('nav', { id: 'mobnav', 'aria-label': 'Panneaux' });
+    const items = [['tree', 'list', 'Arbre'], ['lib', 'catalog', 'Catalogue'], ['props', 'layers', 'Réglages'], ['search', 'search', 'Chercher'], ['ai', 'sun', 'Assistant']];
+    for (const [id, ic, label] of items) {
+      nav.append(E('button', { 'data-sheet': id, title: { tree: 'Arbre de construction', lib: 'Catalogue de composants', props: 'Propriétés et cotes de la sélection', search: 'Rechercher une commande', ai: 'Assistant IA' }[id], html: icon(ic, 22) + `<span>${label}</span>`,
+        onclick: () => {
+          if (id === 'search') { this.setSheet(null); return this.openPalette(); }
+          if (id === 'ai') { this.setSheet(null); this.ai.toggle(); return this.updateMobNav(); }
+          if (this.ai.panel) this.ai.toggle();
+          this.setSheet(this.sheet === id ? null : id);
+        } }));
+    }
+    $('#app').append(nav);
+    // poignée + titre + fermer en tête des panneaux coulissants
+    for (const [sel, title] of [['#left', ''], ['#right', 'Réglages']]) {
+      const head = E('div', { class: 'sheethead' }, E('b', {}, title), E('button', { title: 'Fermer le panneau', html: icon('close', 18), onclick: () => this.setSheet(null) }));
+      $(sel).prepend(head);
+      let y0 = null;
+      head.addEventListener('pointerdown', (e) => { if (e.target.closest('button')) return; y0 = e.clientY; head.setPointerCapture?.(e.pointerId); });
+      head.addEventListener('pointermove', (e) => { if (y0 != null) $(sel).style.transform = `translateY(${Math.max(0, e.clientY - y0)}px)`; });
+      const end = (e) => { if (y0 == null) return; const dy = e.clientY - y0; y0 = null; $(sel).style.transform = ''; if (dy > 60) this.setSheet(null); };
+      head.addEventListener('pointerup', end);
+      head.addEventListener('pointercancel', end);
+    }
+    // une pièce choisie dans le catalogue se pose dans la vue : on libère l'écran
+    $('#pane-lib').addEventListener('click', (e) => { if (this.mobile && e.target.closest('.chip')) setTimeout(() => this.setSheet(null), 0); });
+    // bouton « Terminer » pour les modes qui se quittent avec Échap
+    const done = E('button', { id: 'mobdone', class: 'hidden', onclick: () => this.cancelMode(), html: icon('check', 18) + '<span>Terminer</span>' });
+    $('#viewport').append(done);
+    setInterval(() => {
+      const on = this.mobile && ['place', 'measure', 'align', 'weld', 'pickface'].includes(this.mode) && $('#modal').classList.contains('hidden');
+      if (on === done.classList.contains('hidden')) done.classList.toggle('hidden', !on);
+      if (this.mobile && !!this.ai.panel !== this._aiShown) this.updateMobNav();
+    }, 300);
+
+    // gestes au doigt sur la vue : appui long = menu contextuel, 2 doigts = pas de clic
+    const cv = this.viewer.renderer.domElement;
+    const touches = new Set();
+    let lp = null;
+    const cancelLp = () => { if (lp) { clearTimeout(lp.t); lp = null; } };
+    cv.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse') return;
+      if (!touches.size) this.multiTouch = false;
+      touches.add(e.pointerId);
+      cancelLp();
+      if (touches.size > 1) { this.multiTouch = true; return; }
+      lp = { x: e.clientX, y: e.clientY, t: setTimeout(() => {
+        const p = lp; lp = null;
+        if (!p || touches.size !== 1 || this.handleDrag || this.skDragging) return;
+        this.down = null;
+        const ev = { clientX: p.x, clientY: p.y, button: 2, shiftKey: false, ctrlKey: false, metaKey: false, preventDefault() {} };
+        if (['place', 'measure', 'pickface', 'align', 'weld'].includes(this.mode)) this.cancelMode();
+        else if (this.mode === 'normal') {
+          // le navigateur envoie un « clic » au lever du doigt : il ne doit pas déclencher l'entrée du menu placée sous le doigt
+          let until = Infinity;
+          const block = (k) => { if (performance.now() < until) { k.stopPropagation(); k.preventDefault(); } };
+          window.addEventListener('click', block, true);
+          const lift = () => { if (until !== Infinity) return; until = performance.now() + 500; setTimeout(() => window.removeEventListener('click', block, true), 700); };
+          for (const t of ['pointerup', 'pointercancel']) window.addEventListener(t, lift, { once: true, capture: true });
+          setTimeout(lift, 8000);
+          this.contextMenu(ev);
+          navigator.vibrate?.(12);
+        }
+      }, 550) };
+    }, { capture: true });
+    cv.addEventListener('pointermove', (e) => { if (lp && Math.hypot(e.clientX - lp.x, e.clientY - lp.y) > 10) cancelLp(); });
+    const up = (e) => { touches.delete(e.pointerId); cancelLp(); };
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+
+    const apply = () => {
+      this.mobile = mq.matches;
+      root.classList.toggle('mob', this.mobile);
+      if (!this.mobile) this.setSheet(null);
+      this.updateMobNav();
+    };
+    mq.addEventListener?.('change', apply);
+    apply();
+  }
+
+  /** Ouvre un panneau coulissant sur téléphone : 'tree', 'lib', 'props' ou null pour tout fermer */
+  setSheet(name, fromPane = false) {
+    if (!this.mobile) { if (!fromPane && (name === 'tree' || name === 'lib')) this.showPane(name); return; }
+    this.sheet = name || null;
+    const left = name === 'tree' || name === 'lib';
+    $('#left').classList.toggle('open', left);
+    $('#right').classList.toggle('open', name === 'props');
+    if (left) { $('#left .sheethead b').textContent = name === 'lib' ? 'Catalogue' : 'Arbre de construction'; if (!fromPane) this.showPane(name); }
+    if (!name && document.activeElement?.closest?.('#left, #right')) document.activeElement.blur();
+    this.updateMobNav();
+  }
+
+  updateMobNav() {
+    this._aiShown = !!this.ai?.panel;
+    document.querySelectorAll('#mobnav button').forEach((b) => b.classList.toggle('on', b.dataset.sheet === 'ai' ? this._aiShown : b.dataset.sheet === this.sheet));
   }
 
   showPane(p) {
+    if (this.mobile && this.sheet !== p) this.setSheet(p, true);
     if (document.activeElement && document.activeElement.closest?.('.pane')) document.activeElement.blur();
     document.querySelectorAll('.paneltabs button').forEach((b) => b.classList.toggle('active', b.dataset.pane === p));
     $('#pane-tree').classList.toggle('hidden', p !== 'tree');
     $('#pane-lib').classList.toggle('hidden', p !== 'lib');
-    if (p === 'lib') setTimeout(() => $('#libsearch')?.focus(), 50);
+    if (p === 'lib' && !this.mobile) setTimeout(() => $('#libsearch')?.focus(), 50);
   }
 
   ribbonDef() {
@@ -381,8 +484,9 @@ class App {
       if (this.handleDrag) { this.handleUp(); this.down = null; return; }
       const d = this.down;
       this.down = null;
-      if (!d) return;
-      if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 5 || d.axis) return;
+      if (!d || (e.pointerType !== 'mouse' && this.multiTouch)) return;
+      if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > (e.pointerType === 'mouse' ? 5 : 10) || d.axis) return;
+      if (e.pointerType !== 'mouse' && d.b === 0) this.onMove(e); // au doigt : pas de survol, on place le curseur au point touché
       if (d.b === 0) this.onClick(e);
       if (d.b === 2) {
         if (['place', 'measure', 'pickface', 'align', 'weld'].includes(this.mode)) this.cancelMode();
@@ -421,7 +525,10 @@ class App {
     if (ctrl && e.key.toLowerCase() === 'o') { e.preventDefault(); return this.openFile('.fcad,.json'); }
     if (ctrl && e.key.toLowerCase() === 'k') { e.preventDefault(); return this.openPalette(); }
     this.closeMenu();
-    if (typing) { if (e.key === 'Escape') e.target.blur(); return; }
+    if (typing) {
+      if (e.key === 'Escape') { if (e.target.closest?.('#modal') && !$('#modal').classList.contains('hidden')) this.closeModal(); else e.target.blur(); }
+      return;
+    }
     if (!$('#modal').classList.contains('hidden')) { if (e.key === 'Escape') this.closeModal(); return; }
     if (ctrl && e.key.toLowerCase() === 'z' && !e.shiftKey) { e.preventDefault(); return this.undo(); }
     if (ctrl && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) { e.preventDefault(); return this.redo(); }
@@ -430,7 +537,7 @@ class App {
     if (ctrl && e.key.toLowerCase() === 'a') { e.preventDefault(); this.select(this.model.roots().map((o) => o.id)); return; }
     if (ctrl) return;
     switch (e.key) {
-      case 'Escape': if (this.mode !== 'normal') this.cancelMode(); else this.select([]); break;
+      case 'Escape': if (this.mode !== 'normal') this.cancelMode(); else if (this.ai.panel) this.ai.toggle(); else this.select([]); break;
       case 'Delete': case 'Backspace': if (this.selection.length) this.deleteSel(); break;
       case 'f': case 'F': this.fitView(); break;
       case 'm': case 'M': if (this.selection.length) this.setGizmo('translate'); break;
@@ -1432,7 +1539,19 @@ class App {
     }
     const banner = $('#sketchbanner');
     banner.innerHTML = '';
-    banner.append(E('span', {}, '✏️ Mode esquisse : ' + this.model.displayName(o)), E('button', { onclick: () => this.exitSketch() }, 'Terminer ✓'));
+    // au doigt, pas de clavier physique : un champ pour taper les cotes (longueur, rayon, « 50;30 »…)
+    const val = E('input', { class: 'mobonly', type: 'text', enterkeyhint: 'done', placeholder: 'Cote…', 'aria-label': 'Saisir une cote puis Entrée', autocomplete: 'off' });
+    val.addEventListener('keydown', (k) => {
+      if (k.key !== 'Enter') return;
+      k.preventDefault();
+      const t = val.value.trim();
+      val.value = '';
+      if (!t || !this.editor) return val.blur();
+      this.editor.typed = '';
+      this.editor.applyTyped(t);
+      this.editor.drawPreview();
+    });
+    banner.append(E('span', {}, '✏️ Mode esquisse : ' + this.model.displayName(o)), val, E('button', { onclick: () => this.exitSketch() }, 'Terminer ✓'));
     banner.classList.remove('hidden');
     this.editor.setTool(o.params.entities.length ? 'select' : 'line');
     this.refresh();
@@ -2068,8 +2187,8 @@ class App {
     }
     document.body.append(m);
     const r = m.getBoundingClientRect();
-    m.style.left = Math.min(e.clientX, innerWidth - r.width - 8) + 'px';
-    m.style.top = Math.min(e.clientY, innerHeight - r.height - 8) + 'px';
+    m.style.left = Math.max(8, Math.min(e.clientX, innerWidth - r.width - 8)) + 'px';
+    m.style.top = Math.max(8, Math.min(e.clientY, innerHeight - r.height - 8)) + 'px';
     this.menu = m;
     setTimeout(() => window.addEventListener('pointerdown', this._closer = (ev) => { if (!m.contains(ev.target)) this.closeMenu(); }), 0);
   }
@@ -2093,7 +2212,27 @@ class App {
       for (const g of this.ribbonDef()) for (const b of g.b) cmds.push({ label: b.label, group: `Esquisse › ${g.g}`, ic: b.ic, fn: b.fn, kw: b.title || '' });
     }
     this.mode = saveMode;
-    for (const [v, l] of [['iso', 'Vue isométrique'], ['front', 'Vue de face'], ['top', 'Vue de dessus'], ['right', 'Vue de droite']]) cmds.push({ label: l, group: 'Affichage', ic: v, fn: () => this.setStdView(v) });
+    // synonymes du métier pour retrouver une commande avec ses mots
+    const SYN = {
+      'Perçage': 'trou percer taraudage tarauder lamage fraisure', 'Distance': 'mesurer mesure cote', 'Plan 2D (DXF / PDF)': 'mise en plan dessin cartouche',
+      'Programme découpe': 'gcode cnc laser plasma oxycoupage', 'Programme fraisage': 'gcode cnc usinage contournage', 'Imbrication': 'nesting placement tole',
+      'Calculateurs': 'calcul', 'Développé (DXF)': 'mise a plat flan', 'Thème clair / sombre': 'mode nuit sombre', 'Cordon de soudure': 'souder',
+      'Soustraire': 'booleen enlever', 'Enregistrer projet': 'sauver sauvegarder fcad', 'Raccourcis': 'aide clavier touches', 'Pas à pas': 'tutoriel guide aide apprendre', 'Unir': 'booleen fusionner', 'Nouvelle esquisse': 'dessiner profil 2d', 'Contact face / face': 'contrainte assemblage plaquer',
+    };
+    for (const c of cmds) if (SYN[c.label]) c.kw += ' ' + SYN[c.label];
+    if (this.mode === 'normal') {
+      cmds.push({ label: 'Congé / chanfrein', group: 'Créer › Arêtes', ic: 'filletc', kw: 'arrondi rayon arete', fn: () => {
+        const o = this.selObjs()[0];
+        const sk = o?.type === 'sketch' ? o : o?.params?.sketch && this.model.get(o.params.sketch);
+        if (o && (o.type === 'box' || o.type === 'extrude')) { this.setSheet('props'); this.toast(o.type === 'box' ? 'Réglez « Congé des arêtes » dans les propriétés' : 'Réglez « Arêtes haut / bas » dans les propriétés'); }
+        else if (sk) { this.enterSketch(sk); this.editor.setTool('fillet'); }
+        else this.toast('Congé : dans une esquisse (outil Congé, touche G), ou propriété « Congé des arêtes » d\'un bloc / « Arêtes haut / bas » d\'une extrusion');
+      } });
+    }
+    for (const [l, ic, fn, kw] of [['Nouveau projet', 'new', () => this.newProject(), 'vide effacer'], ['Ouvrir un projet', 'open', () => this.openFile('.fcad,.json'), 'charger fichier fcad'],
+      ['Annuler', 'undo', () => this.undo(), 'ctrl+z retour'], ['Rétablir', 'redo', () => this.redo(), 'ctrl+y refaire'],
+      ['Tout afficher', 'fit', () => this.fitView(), 'zoom cadrer recentrer']]) cmds.push({ label: l, group: 'Projet', ic, fn, kw });
+    for (const [v, l] of [['iso', 'Vue isométrique'], ['front', 'Vue de face'], ['top', 'Vue de dessus'], ['right', 'Vue de droite']]) cmds.push({ label: l, group: 'Affichage', ic: v, fn: () => this.setStdView(v), kw: 'vue camera' });
     if (this.selection.length) for (const m of Object.keys(MATERIALS)) cmds.push({ label: 'Matériau : ' + m, group: 'Sélection', ic: 'layers', fn: () => { for (const o of this.selObjs()) { o.material = m; o.color = null; } this.commit(); this.refresh(); } });
     for (const f of LIBRARY) for (const sz of Object.keys(f.sizes)) cmds.push({ label: `${f.name} ${sz}`, group: `Catalogue › ${f.std}`, ic: FAMILY_ICON(f), fn: () => this.placePart(f, sz), kw: f.cat });
     return cmds;
@@ -2103,10 +2242,11 @@ class App {
     if (this.palette) return;
     this.closeMenu();
     const cmds = this.commandList();
-    const norm = (t) => t.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+    const norm = (t) => t.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[-'’]/g, '');
     const idx = cmds.map((c) => norm(`${c.label} ${c.group} ${c.kw}`));
     const labs = cmds.map((c) => norm(c.label));
-    const input = E('input', { type: 'text', placeholder: 'Que voulez-vous faire ? (ex. : coude, bride DN100, percer, développé, M8…)' });
+    const kws = cmds.map((c) => norm(`${c.label} ${c.kw}`));
+    const input = E('input', { type: 'search', placeholder: 'Que voulez-vous faire ? (ex. : coude, bride DN100, percer, développé, M8…)', 'aria-label': 'Rechercher une commande', autocomplete: 'off', enterkeyhint: 'go' });
     const list = E('div', { class: 'pal-list' });
     const wrap = E('div', { id: 'palette' }, E('div', { class: 'pal-box' }, input, list));
     let shown = [], sel = 0;
@@ -2121,6 +2261,7 @@ class App {
         const lab = labs[i];
         let sc = 0;
         if (lab === q) sc = 100; else if (lab.startsWith(q)) sc = 60; else if (terms.every((t) => lab.includes(t))) sc = 40;
+        else if (terms.every((t) => kws[i].includes(t))) sc = 10;
         if (cmds[i].group.startsWith('Catalogue')) sc -= 5;
         scored.push([sc, i]);
       }
