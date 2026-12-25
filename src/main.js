@@ -9,7 +9,7 @@ import { SketchEditor, sketchObject3D, findLoops, sketchShapes, ENTITY_FIELDS, E
 import * as EX from './exporters.js';
 import { importFile } from './importers.js';
 import { SHEET, SHEET_DEFAULTS, sheetFlat } from './sheet.js';
-import { HOLES, SHAFTS, COMMON_FITS, fit, deviation, bend, THREADS, CUT_MATERIALS, fzFor, BEAM_CASES, STEELS, sectionProps, BOLT_AS, BOLT_CLASSES, boltCheck, weldCheck, beltLength, chainLinks, SPRING_G, bearingLife } from './calc.js';
+import { HOLES, SHAFTS, COMMON_FITS, fit, deviation, bend, THREADS, CUT_MATERIALS, fzFor, BEAM_CASES, STEELS, sectionProps, BOLT_AS, BOLT_CLASSES, boltCheck, weldCheck, beltLength, chainLinks, SPRING_G, bearingLife, FINE_PITCH, threadInfo, beltWrap, springK, pipeLoss } from './calc.js';
 import * as FAB from './fab.js';
 import { icon, TYPE_ICON, FAMILY_ICON } from './icons.js';
 import { Assistant } from './assistant.js';
@@ -2478,40 +2478,70 @@ class App {
     const tabs = [['fit', 'Ajustements ISO'], ['cut', 'Usinage'], ['beam', 'Poutre (RDM)'], ['joint', 'Boulons / soudure'], ['trans', 'Transmission'], ['bearing', 'Roulements / ressorts'], ['fluid', 'Vérins / hydraulique'], ['bend', 'Pliage'], ['mass', 'Masse'], ['thread', 'Perçage / taraudage']];
     const head = E('div', { class: 'calc-tabs' }, ...tabs.map(([k, l]) => E('button', { class: k === tab ? 'on' : '', onclick: () => this.calcDialog(k) }, l)));
     const sel = (opts, v) => E('select', {}, ...opts.map((o) => E('option', { value: o, selected: o === v }, o)));
-    const um = (v) => (Math.abs(v) < 1e-9 ? '0' : (v > 0 ? '+' : '') + fmt(v, 1)) + ' µm';
+    const um = (v) => (Math.abs(v) < 1e-9 ? '0' : (v > 0 ? '+' : '−') + fmt(Math.abs(v), 1)) + ' µm';
+    const note = (html) => E('div', { class: 'note', html });
+    // lecture contrôlée d'un champ : lève une erreur lisible (affichée à la place du résultat) au lieu de NaN
+    const val = (inp, name, { min = -Infinity, gt = false, max = Infinity, int = false } = {}) => {
+      const x = evalNum(inp.value);
+      let err = null;
+      if (x == null) err = 'saisissez un nombre';
+      else if (int && !Number.isInteger(x)) err = 'saisissez un nombre entier';
+      else if (gt ? !(x > min) : !(x >= min)) err = min === 0 ? (gt ? 'doit être supérieur à 0' : 'ne peut pas être négatif') : `doit être ${gt ? 'supérieur à' : 'au moins'} ${fmt(min, 3)}`;
+      else if (x > max) err = `doit être au plus ${fmt(max, 3)}`;
+      inp.classList.toggle('bad', !!err);
+      if (err) throw new Error(`${name} : ${err}.`);
+      return x;
+    };
+    const pos = (inp, name, o = {}) => val(inp, name, { min: 0, gt: true, ...o });
+    const nn = (inp, name, o = {}) => val(inp, name, { min: 0, ...o });
+    const fail = (msg) => { throw new Error(msg); };
+    // exécute un calcul et affiche l'erreur dans la zone de résultat
+    const safe = (target, fn) => () => {
+      try { fn(); } catch (e) {
+        if (!(e instanceof Error) || !e.message) throw e;
+        target.innerHTML = `<div class="errbox">${esc(e.message)}</div>`;
+      }
+    };
+    const on = (inputs, fn) => { for (const i of inputs) { i.addEventListener('input', fn); i.addEventListener('change', fn); } };
     if (tab === 'fit') {
       const D = num(25), H = sel(HOLES, 'H7'), S = sel(SHAFTS, 'g6');
-      const calc = () => {
-        const d = evalNum(D.value);
-        const r = d && fit(d, H.value, S.value);
-        if (!r) { out.innerHTML = '<div class="errbox">Diamètre hors plage (1 à 500 mm) ou combinaison non disponible.</div>'; return; }
-        const mm = (v) => fmt(d + v / 1000, 3);
-        out.innerHTML = `<table class="tbl"><tr><th></th><th>Écart sup.</th><th>Écart inf.</th><th>Maxi</th><th>Mini</th></tr>
-          <tr><td>Alésage Ø${fmt(d)} ${H.value}</td><td>${um(r.H.up)}</td><td>${um(r.H.low)}</td><td>${mm(r.H.up)}</td><td>${mm(r.H.low)}</td></tr>
-          <tr><td>Arbre Ø${fmt(d)} ${S.value}</td><td>${um(r.S.up)}</td><td>${um(r.S.low)}</td><td>${mm(r.S.up)}</td><td>${mm(r.S.low)}</td></tr></table>
-          <p><b>${r.type}</b> — ${r.jmin >= 0 ? `jeu de ${fmt(r.jmin, 1)} à ${fmt(r.jmax, 1)} µm` : r.jmax <= 0 ? `serrage de ${fmt(-r.jmax, 1)} à ${fmt(-r.jmin, 1)} µm` : `de ${fmt(-r.jmin, 1)} µm de serrage à ${fmt(r.jmax, 1)} µm de jeu`}</p>`;
-      };
-      for (const i of [D, H, S]) i.addEventListener('input', calc), i.addEventListener('change', calc);
+      const calc = safe(out, () => {
+        const d = pos(D, 'Diamètre nominal', { max: 500 });
+        const r = fit(d, H.value, S.value) || fail('Combinaison non disponible.');
+        const mm = (v) => (d + v / 1000).toLocaleString('fr-FR', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+        const ra = d <= 3 ? 'jusqu\'à 3' : `de ${[0, 3, 6, 10, 18, 30, 50, 80, 120, 180, 250, 315, 400].find((x, i, a) => d > x && (i === a.length - 1 || d <= a[i + 1]))} à ${[3, 6, 10, 18, 30, 50, 80, 120, 180, 250, 315, 400, 500].find((x) => d <= x)}`;
+        out.innerHTML = `<table class="tbl"><tr><th></th><th>Écart sup.</th><th>Écart inf.</th><th>Tolérance</th><th>Maxi (mm)</th><th>Mini (mm)</th></tr>
+          <tr><td>Alésage Ø${fmt(d, 3)} ${H.value}</td><td>${um(r.H.up)}</td><td>${um(r.H.low)}</td><td>${fmt(r.H.up - r.H.low, 1)} µm</td><td>${mm(r.H.up)}</td><td>${mm(r.H.low)}</td></tr>
+          <tr><td>Arbre Ø${fmt(d, 3)} ${S.value}</td><td>${um(r.S.up)}</td><td>${um(r.S.low)}</td><td>${fmt(r.S.up - r.S.low, 1)} µm</td><td>${mm(r.S.up)}</td><td>${mm(r.S.low)}</td></tr></table>
+          <p><b>${r.type}</b> — ${r.jmin >= 0 ? `jeu de ${fmt(r.jmin, 1)} à ${fmt(r.jmax, 1)} µm` : r.jmax <= 0 ? `serrage de ${fmt(-r.jmax, 1)} à ${fmt(-r.jmin, 1)} µm` : `de ${fmt(-r.jmin, 1)} µm de serrage à ${fmt(r.jmax, 1)} µm de jeu`}</p>
+          <div class="note">ISO 286-2, tranche de diamètres ${ra} mm. Jeu maxi = ES − ei ; jeu mini = EI − es (une valeur négative est un serrage).</div>`;
+      });
+      on([D, H, S], calc);
       body.append(F('Diamètre nominal', D, 'mm'), F('Alésage', H), F('Arbre', S),
         E('div', { class: 'chips' }, ...COMMON_FITS.map(([h, s, t]) => E('button', { class: 'chip', title: t, onclick: () => { H.value = h; S.value = s; calc(); } }, `${h}/${s}`))),
         E('div', { class: 'note' }, ...COMMON_FITS.map(([h, s, t]) => E('div', {}, E('b', {}, `${h}/${s}`), ' : ' + t))));
       calc();
     } else if (tab === 'bend') {
       const a = num(50), b = num(30), A = num(90), e = num(2), Ri = num(2), K = num(0.33);
-      const calc = () => {
-        const r = bend({ a: evalNum(a.value) || 0, b: evalNum(b.value) || 0, A: evalNum(A.value) || 90, e: evalNum(e.value) || 1, Ri: evalNum(Ri.value) || 0, K: evalNum(K.value) ?? 0.33 });
-        out.innerHTML = `<table class="tbl"><tr><td>Longueur développée</td><td><b>${fmt(r.L, 2)} mm</b></td></tr><tr><td>Longueur d'arc (BA)</td><td>${fmt(r.ba, 2)} mm</td></tr><tr><td>Retrait extérieur (SB)</td><td>${fmt(r.sb, 2)} mm</td></tr><tr><td>Déduction de pli (BD)</td><td>${fmt(r.bd, 2)} mm</td></tr></table>`;
-      };
-      for (const i of [a, b, A, e, Ri, K]) i.addEventListener('input', calc);
+      const calc = safe(out, () => {
+        const r = bend({ a: pos(a, 'Aile 1'), b: pos(b, 'Aile 2'), A: pos(A, 'Angle de pliage', { max: 179 }), e: pos(e, 'Épaisseur'), Ri: nn(Ri, 'Rayon intérieur'), K: nn(K, 'Facteur K', { max: 0.5 }) });
+        if (r.sb > Math.min(evalNum(a.value), evalNum(b.value))) fail(`Aile trop courte : chaque aile doit dépasser le retrait extérieur (${fmt(r.sb, 2)} mm).`);
+        out.innerHTML = `<table class="tbl"><tr><td>Longueur développée</td><td><b>${fmt(r.L, 2)} mm</b></td></tr><tr><td>Longueur d'arc (BA)</td><td>${fmt(r.ba, 2)} mm</td></tr><tr><td>Retrait extérieur (SB)</td><td>${fmt(r.sb, 2)} mm</td></tr><tr><td>Déduction de pli (BD)</td><td>${fmt(r.bd, 2)} mm</td></tr></table>
+          <div class="note">BA = A × π/180 × (Ri + K·e) ; SB = (Ri + e) × tan(A/2) ; L = a + b − 2·SB + BA.</div>`;
+      });
+      on([a, b, A, e, Ri, K], calc);
       body.append(F('Aile 1 (cote extérieure)', a, 'mm'), F('Aile 2 (cote extérieure)', b, 'mm'), F('Angle de pliage', A, '°'), F('Épaisseur', e, 'mm'), F('Rayon intérieur', Ri, 'mm'), F('Facteur K', K),
-        E('div', { class: 'note' }, 'Facteur K usuel : 0,33 en pliage en V acier (Ri ≈ e), 0,4 à 0,45 pour Ri ≈ 2e, 0,5 pour les grands rayons. Pour plusieurs plis, utilisez « Tôle pliée » (onglet Chaudronnerie).'));
+        E('div', { class: 'note' }, 'Angle de pliage = angle dont la tôle tourne (90° pour une équerre, 0° = tôle plate). Facteur K usuel : 0,33 en pliage en V acier (Ri ≈ e), 0,4 à 0,45 pour Ri ≈ 2e, 0,5 pour les grands rayons. Pour plusieurs plis, utilisez « Tôle pliée » (onglet Chaudronnerie).'));
       calc();
     } else if (tab === 'mass') {
       const shapes = ['Tôle / plat (L × l × e)', 'Tube rond (De × e × L)', 'Rond plein (D × L)', 'Tube carré (a × e × L)', 'Carré plein (a × L)'];
       const sh = sel(shapes, shapes[0]), mat = sel(Object.keys(MATERIALS), 'Acier');
       const x = num(1000), y = num(500), z = num(3);
-      const calc = () => {
-        const X = evalNum(x.value) || 0, Y = evalNum(y.value) || 0, Zz = evalNum(z.value) || 0, i = shapes.indexOf(sh.value);
+      const labels = () => [['Longueur L', 'Largeur l', 'Épaisseur e'], ['Ø extérieur', 'Épaisseur', 'Longueur'], ['Diamètre', 'Longueur', '—'], ['Côté a', 'Épaisseur', 'Longueur'], ['Côté a', 'Longueur', '—']][shapes.indexOf(sh.value)];
+      const calc = safe(out, () => {
+        const l = labels(), i = shapes.indexOf(sh.value);
+        const X = pos(x, l[0]), Y = pos(y, l[1]), Zz = l[2] === '—' ? 0 : pos(z, l[2]);
+        if ((i === 1 || i === 3) && 2 * Y >= X) fail(`Épaisseur trop forte : elle doit être inférieure à la moitié de ${i === 1 ? 'l\'Ø extérieur' : 'du côté'} (${fmt(X / 2, 2)} mm).`);
         let A = 0, Lm = 0; // section mm² et longueur
         if (i === 0) { A = Y * Zz; Lm = X; }
         if (i === 1) { A = Math.PI / 4 * (X * X - (X - 2 * Y) ** 2); Lm = Zz; }
@@ -2520,33 +2550,34 @@ class App {
         if (i === 4) { A = X * X; Lm = Y; }
         const rho = MATERIALS[mat.value].density;
         const kgm = A * rho / 1000;
-        out.innerHTML = `<table class="tbl"><tr><td>Masse</td><td><b>${fmt(kgm * Lm / 1000, 3)} kg</b></td></tr><tr><td>Masse linéique</td><td>${fmt(kgm, 3)} kg/m</td></tr>${i === 0 ? `<tr><td>Masse surfacique</td><td>${fmt(Zz * rho, 2)} kg/m²</td></tr>` : ''}</table>`;
-      };
-      const labels = () => { const i = shapes.indexOf(sh.value); return [['Longueur L', 'Largeur l', 'Épaisseur e'], ['Ø extérieur', 'Épaisseur', 'Longueur'], ['Diamètre', 'Longueur', '—'], ['Côté a', 'Épaisseur', 'Longueur'], ['Côté a', 'Longueur', '—']][i]; };
+        out.innerHTML = `<table class="tbl"><tr><td>Masse</td><td><b>${fmt(kgm * Lm / 1000, 3)} kg</b></td></tr><tr><td>Masse linéique</td><td>${fmt(kgm, 3)} kg/m</td></tr>${i === 0 ? `<tr><td>Masse surfacique</td><td>${fmt(Zz * rho, 2)} kg/m²</td></tr>` : ''}<tr><td>Section</td><td>${fmt(A, 1)} mm²</td></tr></table>
+          <div class="note">Masse = section × longueur × masse volumique (${fmt(rho, 3)} g/cm³)${i === 3 ? ' ; tube carré à angles vifs (les rayons d\'angle réels réduisent légèrement la masse)' : ''}.</div>`;
+      });
       const fx = F('', x, 'mm'), fy = F('', y, 'mm'), fz = F('', z, 'mm');
-      const relabel = () => { const l = labels(); fx.firstChild.textContent = l[0]; fy.firstChild.textContent = l[1]; fz.firstChild.textContent = l[2]; fz.style.display = l[2] === '—' ? 'none' : ''; calc(); };
-      for (const i of [x, y, z]) i.addEventListener('input', calc);
-      sh.addEventListener('change', relabel); mat.addEventListener('change', calc);
+      const relabel = () => { const l = labels(); fx.firstChild.textContent = l[0]; fy.firstChild.textContent = l[1]; fz.firstChild.textContent = l[2]; fz.style.display = l[2] === '—' ? 'none' : ''; z.classList.remove('bad'); calc(); };
+      on([x, y, z, mat], calc);
+      sh.addEventListener('change', relabel);
       body.append(F('Forme', sh), F('Matériau', mat), fx, fy, fz);
       relabel();
     } else if (tab === 'cut') {
       const op = sel(['Fraisage', 'Perçage', 'Tournage'], 'Fraisage'), mat = sel(Object.keys(CUT_MATERIALS), 'Acier doux (S235, C35)'), tool = sel(['Carbure', 'Acier rapide (HSS)'], 'Carbure');
       const D = num(10), z = num(3), f = num(0.15);
-      const calc = () => {
-        const m = CUT_MATERIALS[mat.value], d = evalNum(D.value) || 1, carb = tool.value === 'Carbure';
+      const fD_ = F('Ø de l\'outil', D, 'mm'), fz_ = F('Nombre de dents', z), ff_ = F('Avance par tour', f, 'mm/tr');
+      const calc = safe(out, () => {
+        fz_.style.display = op.value === 'Fraisage' ? '' : 'none'; ff_.style.display = op.value === 'Tournage' ? '' : 'none';
+        fD_.firstChild.textContent = op.value === 'Tournage' ? 'Ø de la pièce' : 'Ø de l\'outil';
+        const m = CUT_MATERIALS[mat.value], carb = tool.value === 'Carbure';
+        const d = pos(D, fD_.firstChild.textContent);
         let vc = op.value === 'Tournage' ? (carb ? m.turn : m.hss * 1.2) : carb ? m.carb : m.hss;
         if (op.value === 'Perçage') vc *= 0.7;
         const N = (1000 * vc) / (Math.PI * d);
-        let vf, extra;
-        if (op.value === 'Fraisage') { const fz = fzFor(d, mat.value); vf = fz * (evalNum(z.value) || 1) * N; extra = `<tr><td>Avance par dent fz</td><td>${fmt(fz, 3)} mm/dent</td></tr>`; }
-        else if (op.value === 'Perçage') { const fr = Math.max(0.03, d * 0.015 * (/Aluminium|Plastiques/.test(mat.value) ? 1.5 : 1)); vf = fr * N; extra = `<tr><td>Avance par tour</td><td>${fmt(fr, 3)} mm/tr</td></tr>`; }
-        else { const fr = evalNum(f.value) || 0.1; vf = fr * N; extra = `<tr><td>Avance par tour</td><td>${fmt(fr, 3)} mm/tr</td></tr>`; }
-        out.innerHTML = `<table class="tbl"><tr><td>Vitesse de coupe Vc</td><td>${fmt(vc, 0)} m/min</td></tr><tr><td><b>Vitesse de rotation N</b></td><td><b>${fmt(N, 0)} tr/min</b></td></tr>${extra}<tr><td><b>Vitesse d'avance Vf</b></td><td><b>${fmt(vf, 0)} mm/min</b></td></tr></table><div class="note">Valeurs de départ indicatives (outil revêtu, arrosage). Ajustez selon le fabricant d'outil, la rigidité de la machine et l'état de surface visé.</div>`;
-        fz_.style.display = op.value === 'Fraisage' ? '' : 'none'; ff_.style.display = op.value === 'Tournage' ? '' : 'none';
-        fD_.firstChild.textContent = op.value === 'Tournage' ? 'Ø de la pièce' : 'Ø de l\'outil';
-      };
-      const fD_ = F('Ø de l\'outil', D, 'mm'), fz_ = F('Nombre de dents', z), ff_ = F('Avance par tour', f, 'mm/tr');
-      for (const i of [op, mat, tool, D, z, f]) { i.addEventListener('input', calc); i.addEventListener('change', calc); }
+        let vf, extra, formula;
+        if (op.value === 'Fraisage') { const nz = pos(z, 'Nombre de dents', { int: true }); const fz = fzFor(d, mat.value); vf = fz * nz * N; extra = `<tr><td>Avance par dent fz</td><td>${fmt(fz, 3)} mm/dent</td></tr>`; formula = 'Vf = fz × z × N'; }
+        else if (op.value === 'Perçage') { const fr = Math.max(0.03, d * 0.015 * (/Aluminium|Plastiques/.test(mat.value) ? 1.5 : 1)); vf = fr * N; extra = `<tr><td>Avance par tour</td><td>${fmt(fr, 3)} mm/tr</td></tr>`; formula = 'Vf = f × N'; }
+        else { const fr = pos(f, 'Avance par tour'); vf = fr * N; extra = `<tr><td>Avance par tour</td><td>${fmt(fr, 3)} mm/tr</td></tr>`; formula = 'Vf = f × N'; }
+        out.innerHTML = `<table class="tbl"><tr><td>Vitesse de coupe Vc</td><td>${fmt(vc, 0)} m/min</td></tr><tr><td><b>Vitesse de rotation N</b></td><td><b>${fmt(N, 0)} tr/min</b></td></tr>${extra}<tr><td><b>Vitesse d'avance Vf</b></td><td><b>${fmt(vf, 0)} mm/min</b></td></tr></table><div class="note">N = 1000 × Vc / (π × D) ; ${formula}. Valeurs de départ indicatives (outil revêtu, arrosage). Ajustez selon le fabricant d'outil, la rigidité de la machine et l'état de surface visé.</div>`;
+      });
+      on([op, mat, tool, D, z, f], calc);
       body.append(F('Opération', op), F('Matière usinée', mat), F('Outil', tool), fD_, fz_, ff_);
       calc();
     } else if (tab === 'beam') {
@@ -2555,14 +2586,17 @@ class App {
       const mat = sel(Object.keys(STEELS), 'Acier S235'), cas = sel(Object.keys(BEAM_CASES), Object.keys(BEAM_CASES)[0]);
       const L = num(3000), Fk = num(5), q = num(0), lim = sel(['L/200', 'L/300', 'L/500'], 'L/300');
       const pp = E('input', { type: 'checkbox', checked: true });
+      const FORM = { 'Sur 2 appuis – charge au centre': 'M = F·L/4 + q·L²/8 ; f = F·L³/(48·E·I) + 5·q·L⁴/(384·E·I)', 'Console (encastrée) – charge en bout': 'M = F·L + q·L²/2 ; f = F·L³/(3·E·I) + q·L⁴/(8·E·I)', 'Bi-encastrée – charge au centre': 'M = F·L/8 + q·L²/12 ; f = F·L³/(192·E·I) + q·L⁴/(384·E·I)' };
       const fillSizes = () => { const f = fams.find((x) => x.name === fam.value); size.innerHTML = ''; for (const k of Object.keys(f.sizes)) size.append(E('option', { value: k, selected: k === f.defSize }, k)); };
-      const calc = () => {
+      const calc = safe(out, () => {
+        const Lm = pos(L, 'Portée L'), F_ = nn(Fk, 'Charge ponctuelle F') * 1000, q0 = nn(q, 'Charge répartie q');
         const f = fams.find((x) => x.name === fam.value);
         const g = this.model.baseGeometry({ type: 'part', params: { ...partDefaults(f, size.value), L: 10, axis: 'Z' } });
         const s = sectionProps(g, 10), M_ = STEELS[mat.value];
         const strong = axis.value.startsWith('Fort');
         const I = strong ? s.Ix : s.Iy, v = strong ? s.vy : s.vx, W = I / v;
-        const Lm = evalNum(L.value) || 1, F_ = (evalNum(Fk.value) || 0) * 1000, qn = (evalNum(q.value) || 0) + (pp.checked ? (s.A * M_.rho * 9.81) / 1e6 : 0); // N/mm
+        if (!(I > 0 && W > 0)) fail('Section du profilé non calculable.');
+        const qn = q0 + (pp.checked ? (s.A * M_.rho * 9.81) / 1e6 : 0); // N/mm = kN/m
         const c = BEAM_CASES[cas.value];
         const M = c.M(F_, qn, Lm), fl = c.f(F_, qn, Lm, M_.E * I), sig = M / W;
         const flim = Lm / +lim.value.split('/')[1];
@@ -2573,10 +2607,10 @@ class App {
           <tr><td>Moment maxi</td><td>${fmt(M / 1e6, 2)} kN·m</td><td>Charge répartie totale</td><td>${fmt(qn, 3)} kN/m</td></tr>
           <tr><td><b>Contrainte maxi</b></td><td><b>${fmt(sig, 1)} MPa</b> / fy ${M_.fy}</td><td>${okS ? '✅' : '❌'} Taux</td><td><b>${fmt((100 * sig) / M_.fy, 0)} %</b></td></tr>
           <tr><td><b>Flèche maxi</b></td><td><b>${fmt(fl, 2)} mm</b></td><td>${okF ? '✅' : '❌'} Limite ${lim.value}</td><td>${fmt(flim, 1)} mm</td></tr></table>
-          <div class="note">Vérification élastique simplifiée (sans déversement, flambement, ni coefficients de pondération). Section calculée sur la géométrie du profilé. Pour un ouvrage, faites valider par un bureau d'études.</div>`;
-      };
+          <div class="note">${FORM[cas.value] || ''} ; σ = M / W (q répartie sur toute la portée, E = ${fmt(M_.E, 0)} MPa).<br>Vérification élastique simplifiée (sans déversement, flambement, ni coefficients de pondération). Section calculée sur la géométrie du profilé. Pour un ouvrage, faites valider par un bureau d'études.</div>`;
+      });
       fam.addEventListener('change', () => { fillSizes(); calc(); });
-      for (const i of [size, axis, mat, cas, L, Fk, q, lim, pp]) { i.addEventListener('input', calc); i.addEventListener('change', calc); }
+      on([size, axis, mat, cas, L, Fk, q, lim, pp], calc);
       fillSizes();
       body.append(F('Profilé', fam), F('Taille', size), F('Axe de flexion', axis), F('Matériau', mat), F('Cas de charge', cas), F('Portée L', L, 'mm'), F('Charge ponctuelle F', Fk, 'kN'), F('Charge répartie q', q, 'kN/m'), F('Poids propre inclus', pp), F('Flèche admissible', lim));
       calc();
@@ -2584,75 +2618,149 @@ class App {
       const size = sel(Object.keys(BOLT_AS), 'M12'), cls = sel(Object.keys(BOLT_CLASSES), '8.8'), n = num(4), pl = sel(['1', '2'], '1'), V = num(40), N = num(0);
       const st = sel(Object.keys(STEELS).filter((k) => k.startsWith('Acier')), 'Acier S235'), a = num(4), Lw = num(100), Fw = num(50);
       const res1 = E('div'), res2 = E('div');
-      const calc = () => {
-        const b = boltCheck({ size: size.value, cls: cls.value, n: Math.max(1, evalNum(n.value) || 1), planes: +pl.value, V: evalNum(V.value) || 0, N: evalNum(N.value) || 0 });
-        res1.innerHTML = `<table class="tbl"><tr><td>Résistance au cisaillement / boulon</td><td>${fmt(b.FvRd, 1)} kN</td><td>Effort par boulon</td><td>${fmt(b.Fv, 1)} kN</td></tr><tr><td>Résistance à la traction / boulon</td><td>${fmt(b.FtRd, 1)} kN</td><td>Effort par boulon</td><td>${fmt(b.Ft, 1)} kN</td></tr><tr><td><b>Taux d'utilisation</b></td><td colspan="3"><b>${b.ratio <= 1 && b.ratioT <= 1 ? '✅' : '❌'} ${fmt(b.ratio * 100, 0)} %</b> (cisaillement + traction combinés)</td></tr></table>`;
-        const w = weldCheck({ steel: st.value, a: evalNum(a.value) || 1, L: evalNum(Lw.value) || 1, F: evalNum(Fw.value) || 0 });
-        res2.innerHTML = `<table class="tbl"><tr><td>Résistance du cordon</td><td>${fmt(w.fvw, 0)} MPa</td><td>Effort admissible</td><td>${fmt(w.FwRd, 1)} kN</td></tr><tr><td><b>Taux d'utilisation</b></td><td colspan="3"><b>${w.ratio <= 1 ? '✅' : '❌'} ${fmt(w.ratio * 100, 0)} %</b></td></tr></table>`;
-      };
-      for (const i of [size, cls, n, pl, V, N, st, a, Lw, Fw]) { i.addEventListener('input', calc); i.addEventListener('change', calc); }
+      const ok = (r) => (r <= 1 ? '✅' : '❌');
+      const calc1 = safe(res1, () => {
+        const b = boltCheck({ size: size.value, cls: cls.value, n: pos(n, 'Nombre de boulons', { int: true }), planes: +pl.value, V: nn(V, 'Effort tranchant'), N: nn(N, 'Effort de traction') });
+        const c = BOLT_CLASSES[cls.value];
+        const tot = Math.max(b.ratio, b.ratioT);
+        res1.innerHTML = `<table class="tbl"><tr><td>Résistance au cisaillement / boulon F<sub>v,Rd</sub></td><td>${fmt(b.FvRd, 1)} kN</td><td>Effort par boulon</td><td>${fmt(b.Fv, 1)} kN</td></tr><tr><td>Résistance à la traction / boulon F<sub>t,Rd</sub></td><td>${fmt(b.FtRd, 1)} kN</td><td>Effort par boulon</td><td>${fmt(b.Ft, 1)} kN</td></tr>
+          <tr><td>Traction seule F<sub>t</sub>/F<sub>t,Rd</sub></td><td colspan="3">${ok(b.ratioT)} ${fmt(b.ratioT * 100, 0)} %</td></tr>
+          <tr><td>Interaction F<sub>v</sub>/F<sub>v,Rd</sub> + F<sub>t</sub>/(1,4·F<sub>t,Rd</sub>)</td><td colspan="3">${ok(b.ratio)} ${fmt(b.ratio * 100, 0)} %</td></tr>
+          <tr><td><b>Taux d'utilisation</b></td><td colspan="3"><b>${ok(tot)} ${fmt(tot * 100, 0)} %</b></td></tr></table>
+          <div class="note">F<sub>v,Rd</sub> = α<sub>v</sub> × f<sub>ub</sub> × A<sub>s</sub> / γ<sub>M2</sub> × plans (α<sub>v</sub> = ${fmt(c.av, 1)}, f<sub>ub</sub> = ${c.fub} MPa, A<sub>s</sub> = ${fmt(BOLT_AS[size.value], 1)} mm², plan de cisaillement dans le filetage) ; F<sub>t,Rd</sub> = 0,9 × f<sub>ub</sub> × A<sub>s</sub> / γ<sub>M2</sub>.</div>`;
+      });
+      const calc2 = safe(res2, () => {
+        const av = pos(a, 'Gorge a'), Lv = pos(Lw, 'Longueur utile');
+        const w = weldCheck({ steel: st.value, a: av, L: Lv, F: nn(Fw, 'Effort') });
+        const warn = [];
+        if (av < 3) warn.push('gorge a inférieure à 3 mm (minimum EN 1993-1-8 § 4.5.2)');
+        if (Lv < Math.max(30, 6 * av)) warn.push(`longueur utile inférieure à max(30 mm ; 6·a = ${fmt(6 * av, 0)} mm) : le cordon ne peut pas être compté comme porteur`);
+        res2.innerHTML = `<table class="tbl"><tr><td>Résistance du cordon f<sub>vw,d</sub></td><td>${fmt(w.fvw, 0)} MPa</td><td>Effort admissible</td><td>${fmt(w.FwRd, 1)} kN</td></tr><tr><td><b>Taux d'utilisation</b></td><td colspan="3"><b>${ok(w.ratio) && !warn.length ? ok(w.ratio) : '❌'} ${fmt(w.ratio * 100, 0)} %</b></td></tr></table>
+          ${warn.length ? `<div class="errbox">⚠ ${warn.join(' ; ')}.</div>` : ''}
+          <div class="note">f<sub>vw,d</sub> = f<sub>u</sub> / (√3 × β<sub>w</sub> × γ<sub>M2</sub>) avec f<sub>u</sub> = ${STEELS[st.value].fu} MPa, β<sub>w</sub> = ${fmt(STEELS[st.value].bw, 2)} ; F<sub>w,Rd</sub> = f<sub>vw,d</sub> × a × L.</div>`;
+      });
+      on([size, cls, n, pl, V, N], calc1); on([st, a, Lw, Fw], calc2);
       body.append(E('h4', {}, 'Assemblage boulonné (cisaillement / traction)'), F('Diamètre', size), F('Classe', cls), F('Nombre de boulons', n), F('Plans de cisaillement', pl), F('Effort tranchant total V', V, 'kN'), F('Effort de traction total N', N, 'kN'), res1,
         E('h4', {}, 'Cordon de soudure d\'angle (méthode simplifiée)'), F('Acier', st), F('Gorge a', a, 'mm'), F('Longueur utile', Lw, 'mm'), F('Effort', Fw, 'kN'), res2,
-        E('div', { class: 'note' }, 'Méthodes simplifiées de l\'Eurocode 3 (EN 1993-1-8), γM2 = 1,25, valeurs de calcul (efforts déjà pondérés). La pression diamétrale et le poinçonnement ne sont pas vérifiés.'));
-      calc();
+        E('div', { class: 'note' }, 'Méthodes simplifiées de l\'Eurocode 3 (EN 1993-1-8), γM2 = 1,25, valeurs de calcul (efforts déjà pondérés), efforts répartis également entre les boulons. La pression diamétrale et le poinçonnement ne sont pas vérifiés.'));
+      calc1(); calc2();
     } else if (tab === 'trans') {
       const D = num(200), d = num(100), C = num(500), N1 = num(1450);
       const p = num(12.7), z1 = num(17), z2 = num(34), Cc = num(400);
       const m = num(2), g1 = num(20), g2 = num(60);
       const r1 = E('div'), r2 = E('div'), r3 = E('div');
-      const calc = () => {
-        const Dv = evalNum(D.value) || 1, dv = evalNum(d.value) || 1, Cv = evalNum(C.value) || 1, n1 = evalNum(N1.value) || 0;
-        r1.innerHTML = `<table class="tbl"><tr><td>Longueur primitive de courroie</td><td><b>${fmt(beltLength(Dv, dv, Cv), 0)} mm</b></td></tr><tr><td>Rapport</td><td>${fmt(Dv / dv, 3)}</td></tr><tr><td>Vitesse de la poulie menée</td><td>${fmt((n1 * dv) / Dv, 0)} tr/min</td></tr><tr><td>Vitesse linéaire de courroie</td><td>${fmt((Math.PI * dv * n1) / 60000, 2)} m/s</td></tr></table>`;
-        const ch = chainLinks(evalNum(p.value) || 1, evalNum(z1.value) || 1, evalNum(z2.value) || 1, evalNum(Cc.value) || 1);
-        r2.innerHTML = `<table class="tbl"><tr><td>Nombre de maillons (pair)</td><td><b>${ch.n}</b> (calcul ${fmt(ch.X, 2)})</td></tr><tr><td>Rapport</td><td>${fmt((evalNum(z2.value) || 1) / (evalNum(z1.value) || 1), 3)}</td></tr></table>`;
-        const mv = evalNum(m.value) || 1, a1 = evalNum(g1.value) || 1, a2 = evalNum(g2.value) || 1;
-        r3.innerHTML = `<table class="tbl"><tr><td>Entraxe</td><td><b>${fmt((mv * (a1 + a2)) / 2, 2)} mm</b></td></tr><tr><td>Rapport de réduction</td><td>${fmt(a2 / a1, 3)}</td></tr><tr><td>Ø primitifs</td><td>${fmt(mv * a1, 1)} / ${fmt(mv * a2, 1)} mm</td></tr></table>`;
-      };
-      for (const i of [D, d, C, N1, p, z1, z2, Cc, m, g1, g2]) i.addEventListener('input', calc);
+      const calc1 = safe(r1, () => {
+        const Dv = pos(D, 'Ø grande poulie'), dv = pos(d, 'Ø petite poulie'), Cv = pos(C, 'Entraxe'), n1 = nn(N1, 'Vitesse moteur');
+        if (Cv <= (Dv + dv) / 2) fail(`Entraxe trop faible : les poulies se touchent (il faut plus de ${fmt((Dv + dv) / 2, 1)} mm).`);
+        r1.innerHTML = `<table class="tbl"><tr><td>Longueur primitive de courroie</td><td><b>${fmt(beltLength(Dv, dv, Cv), 0)} mm</b></td></tr><tr><td>Rapport</td><td>${fmt(Dv / dv, 3)}</td></tr><tr><td>Vitesse de la poulie menée</td><td>${fmt((n1 * dv) / Dv, 0)} tr/min</td></tr><tr><td>Vitesse linéaire de courroie</td><td>${fmt((Math.PI * dv * n1) / 60000, 2)} m/s</td></tr><tr><td>Angle d'enroulement (petite poulie)</td><td>${fmt(beltWrap(Dv, dv, Cv), 0)}°</td></tr></table>
+          <div class="note">L = 2·C + π·(D + d)/2 + (D − d)²/(4·C) ; v = π·d·N/60 000 ; β = 180° − 2·asin((D − d)/(2·C)).</div>`;
+      });
+      const calc2 = safe(r2, () => {
+        const P_ = pos(p, 'Pas'), a1 = pos(z1, 'Dents pignon', { int: true }), a2 = pos(z2, 'Dents couronne', { int: true }), Cv = pos(Cc, 'Entraxe');
+        const dp = (z) => P_ / Math.sin(Math.PI / z);
+        if (Cv <= (dp(a1) + dp(a2)) / 2) fail(`Entraxe trop faible : les roues dentées se touchent (il faut plus de ${fmt((dp(a1) + dp(a2)) / 2, 1)} mm).`);
+        const ch = chainLinks(P_, a1, a2, Cv);
+        r2.innerHTML = `<table class="tbl"><tr><td>Nombre de maillons (pair)</td><td><b>${ch.n}</b> (calcul ${fmt(ch.X, 2)})</td></tr><tr><td>Entraxe réel avec ${ch.n} maillons</td><td>${fmt(ch.C, 1)} mm</td></tr><tr><td>Rapport</td><td>${fmt(a2 / a1, 3)}</td></tr><tr><td>Ø primitifs</td><td>${fmt(dp(a1), 1)} / ${fmt(dp(a2), 1)} mm</td></tr></table>
+          <div class="note">X = 2·C/p + (z1 + z2)/2 + p·(z2 − z1)²/(4·π²·C), arrondi au nombre pair supérieur ; Ø primitif = p / sin(180°/z).</div>`;
+      });
+      const calc3 = safe(r3, () => {
+        const mv = pos(m, 'Module'), a1 = pos(g1, 'Dents pignon', { int: true }), a2 = pos(g2, 'Dents roue', { int: true });
+        r3.innerHTML = `<table class="tbl"><tr><td>Entraxe</td><td><b>${fmt((mv * (a1 + a2)) / 2, 2)} mm</b></td></tr><tr><td>Rapport de réduction</td><td>${fmt(a2 / a1, 3)}</td></tr><tr><td>Ø primitifs</td><td>${fmt(mv * a1, 1)} / ${fmt(mv * a2, 1)} mm</td></tr><tr><td>Ø de tête</td><td>${fmt(mv * (a1 + 2), 1)} / ${fmt(mv * (a2 + 2), 1)} mm</td></tr><tr><td>Ø de pied</td><td>${fmt(mv * (a1 - 2.5), 1)} / ${fmt(mv * (a2 - 2.5), 1)} mm</td></tr></table>
+          <div class="note">Denture droite normale sans déport (profil ISO 53) : d = m·z ; da = m·(z + 2) ; df = m·(z − 2,5) ; a = m·(z1 + z2)/2.</div>`;
+      });
+      on([D, d, C, N1], calc1); on([p, z1, z2, Cc], calc2); on([m, g1, g2], calc3);
       body.append(E('h4', {}, 'Courroie (2 poulies)'), F('Ø grande poulie', D, 'mm'), F('Ø petite poulie (motrice)', d, 'mm'), F('Entraxe', C, 'mm'), F('Vitesse moteur', N1, 'tr/min'), r1,
         E('h4', {}, 'Chaîne à rouleaux'), F('Pas (12,7 = 08B / ½")', p, 'mm'), F('Dents pignon', z1), F('Dents couronne', z2), F('Entraxe', Cc, 'mm'), r2,
-        E('h4', {}, 'Engrenages droits'), F('Module', m), F('Dents pignon', g1), F('Dents roue', g2), r3);
-      calc();
+        E('h4', {}, 'Engrenages droits'), F('Module', m, 'mm'), F('Dents pignon', g1), F('Dents roue', g2), r3);
+      calc1(); calc2(); calc3();
     } else if (tab === 'bearing') {
       const C = num(13.5), P = num(2), N = num(1500), typ = sel(['Billes', 'Rouleaux'], 'Billes');
       const dw = num(2), De = num(20), na = num(8), gm = sel(Object.keys(SPRING_G), Object.keys(SPRING_G)[0]), fl = num(5);
       const r1 = E('div'), r2 = E('div');
-      const calc = () => {
-        const b = bearingLife(evalNum(C.value) || 1, evalNum(P.value) || 1, evalNum(N.value) || 1, typ.value === 'Rouleaux');
-        r1.innerHTML = `<table class="tbl"><tr><td>Durée L10</td><td>${fmt(b.L10, 1)} millions de tours</td></tr><tr><td><b>Durée en heures</b></td><td><b>${fmt(b.hours, 0)} h</b> (≈ ${fmt(b.hours / 2000, 1)} ans à 8 h/jour)</td></tr></table><div class="note">C = charge dynamique de base du catalogue fabricant (ex. 6204 : C ≈ 13,5 kN). P = charge équivalente.</div>`;
-        const d = evalNum(dw.value) || 0.1, Dm = (evalNum(De.value) || 1) - d, n = evalNum(na.value) || 1;
+      const calc1 = safe(r1, () => {
+        const roller = typ.value === 'Rouleaux';
+        const b = bearingLife(pos(C, 'Charge dynamique C'), pos(P, 'Charge équivalente P'), pos(N, 'Vitesse'), roller);
+        r1.innerHTML = `<table class="tbl"><tr><td>Durée L10</td><td>${fmt(b.L10, 1)} millions de tours</td></tr><tr><td><b>Durée en heures L10h</b></td><td><b>${fmt(b.hours, 0)} h</b> (≈ ${fmt(b.hours / 2000, 1)} ans à 8 h/jour, 250 jours/an)</td></tr></table>
+          <div class="note">L10 = (C/P)<sup>${roller ? '10/3' : '3'}</sup> millions de tours (${roller ? 'rouleaux' : 'billes'}) ; L10h = L10 × 10⁶ / (60 × N). Fiabilité 90 %. C = charge dynamique de base du catalogue fabricant (ex. 6204 : C ≈ 13,5 kN). P = charge équivalente.</div>`;
+      });
+      const calc2 = safe(r2, () => {
+        const d = pos(dw, 'Ø du fil'), Dext = pos(De, 'Ø extérieur'), n = pos(na, 'Spires actives'), f = nn(fl, 'Flèche');
+        const Dm = Dext - d;
+        if (Dm <= d) fail('Ø extérieur trop petit par rapport au fil (il faut Ø extérieur > 2 × Ø du fil).');
+        const w = Dm / d, kc = springK(w);
         const k = (SPRING_G[gm.value] * d ** 4) / (8 * Dm ** 3 * n);
-        const f = evalNum(fl.value) || 0, Fs = k * f, tau = (8 * Fs * Dm) / (Math.PI * d ** 3) * (1 + 0.5 * d / Dm);
-        r2.innerHTML = `<table class="tbl"><tr><td><b>Raideur k</b></td><td><b>${fmt(k, 2)} N/mm</b></td></tr><tr><td>Effort à ${fmt(f, 1)} mm</td><td>${fmt(Fs, 1)} N</td></tr><tr><td>Contrainte de torsion</td><td>${fmt(tau, 0)} MPa</td></tr></table>`;
-      };
-      for (const i of [C, P, N, typ, dw, De, na, gm, fl]) { i.addEventListener('input', calc); i.addEventListener('change', calc); }
+        const Fs = k * f, tau0 = (8 * Fs * Dm) / (Math.PI * d ** 3), tau = tau0 * kc;
+        r2.innerHTML = `<table class="tbl"><tr><td><b>Raideur k</b></td><td><b>${fmt(k, 2)} N/mm</b></td></tr><tr><td>Effort à ${fmt(f, 1)} mm</td><td>${fmt(Fs, 1)} N</td></tr><tr><td>Diamètre moyen / indice w</td><td>${fmt(Dm, 2)} mm / ${fmt(w, 2)}</td></tr><tr><td>Contrainte de torsion corrigée</td><td>${fmt(tau, 0)} MPa (non corrigée ${fmt(tau0, 0)} MPa)</td></tr></table>
+          ${w < 4 || w > 20 ? '<div class="errbox">⚠ Indice d\'enroulement w hors de la plage conseillée 4 à 20 (EN 13906-1).</div>' : ''}
+          <div class="note">k = G·d⁴ / (8·Dm³·n) avec G = ${fmt(SPRING_G[gm.value], 0)} MPa, Dm = De − d ; τ = k<sub>B</sub> × 8·F·Dm / (π·d³), k<sub>B</sub> = (w + 0,5)/(w − 0,75) = ${fmt(kc, 3)} (Bergsträsser, EN 13906-1).</div>`;
+      });
+      on([C, P, N, typ], calc1); on([dw, De, na, gm, fl], calc2);
       body.append(E('h4', {}, 'Durée de vie d\'un roulement (ISO 281)'), F('Charge dynamique C', C, 'kN'), F('Charge équivalente P', P, 'kN'), F('Vitesse', N, 'tr/min'), F('Type', typ), r1,
         E('h4', {}, 'Ressort de compression'), F('Ø du fil', dw, 'mm'), F('Ø extérieur', De, 'mm'), F('Spires actives', na), F('Matériau', gm), F('Flèche', fl, 'mm'), r2);
-      calc();
+      calc1(); calc2();
     } else if (tab === 'fluid') {
       const D = num(50), d = num(20), p = num(6), Q = num(20), c = num(200), cyc = num(10);
-      const r1 = E('div');
-      const calc = () => {
-        const Dv = evalNum(D.value) || 1, dv = Math.min(evalNum(d.value) || 0, Dv * 0.99), pv = evalNum(p.value) || 0, Qv = evalNum(Q.value) || 0, cv = evalNum(c.value) || 0;
+      const di = num(10), Lp = num(5), nu = num(46), rho = num(870);
+      const r1 = E('div'), r2 = E('div');
+      const calc1 = safe(r1, () => {
+        const Dv = pos(D, 'Alésage du vérin'), dv = nn(d, 'Ø de la tige'), pv = nn(p, 'Pression'), Qv = nn(Q, 'Débit'), cv = nn(c, 'Course'), cy = nn(cyc, 'Cycles par minute');
+        if (dv >= Dv) fail('Ø de la tige : doit être inférieur à l\'alésage du vérin.');
         const S = Math.PI * Dv * Dv / 4, S2 = S - Math.PI * dv * dv / 4;
-        const air = ((S + S2) * cv / 1e6) * (pv + 1.013); // litres normaux par cycle aller-retour
-        out.innerHTML = '';
-        r1.innerHTML = `<table class="tbl"><tr><td><b>Poussée (sortie)</b></td><td><b>${fmt(pv * 0.1 * S / 1000, 2)} kN</b> (${fmt(pv * 0.1 * S / 9.81, 0)} kg)</td></tr><tr><td><b>Traction (rentrée)</b></td><td><b>${fmt(pv * 0.1 * S2 / 1000, 2)} kN</b></td></tr>
+        const air = ((S + S2) * cv / 1e6) * (pv + 1.013) / 1.013; // litres normaux par cycle aller-retour
+        r1.innerHTML = `<table class="tbl"><tr><td><b>Poussée (sortie)</b></td><td><b>${fmt(pv * 0.1 * S / 1000, 2)} kN</b> (${fmt(pv * 0.1 * S / 9.81, 0)} kg)</td></tr><tr><td><b>Traction (rentrée)</b></td><td><b>${fmt(pv * 0.1 * S2 / 1000, 2)} kN</b> (${fmt(pv * 0.1 * S2 / 9.81, 0)} kg)</td></tr>
+          <tr><td>Section piston / annulaire</td><td>${fmt(S / 100, 2)} / ${fmt(S2 / 100, 2)} cm²</td></tr>
           <tr><td>Vitesse de sortie (hydraulique, débit Q)</td><td>${fmt((Qv * 1e6 / 60) / S / 1000, 3)} m/s</td></tr><tr><td>Vitesse de rentrée</td><td>${fmt((Qv * 1e6 / 60) / S2 / 1000, 3)} m/s</td></tr>
           <tr><td>Puissance hydraulique p·Q</td><td>${fmt((pv * Qv) / 600, 2)} kW</td></tr>
-          <tr><td>Consommation d'air (pneumatique)</td><td>${fmt(air, 2)} NL/cycle — ${fmt(air * (evalNum(cyc.value) || 0), 1)} NL/min</td></tr></table>
-          <div class="note">Efforts théoriques (sans frottement : comptez 85 à 90 % en pratique). Consommation d'air en litres normaux pour un aller-retour.</div>`;
-      };
-      for (const i of [D, d, p, Q, c, cyc]) i.addEventListener('input', calc);
-      body.append(F('Alésage du vérin', D, 'mm'), F('Ø de la tige', d, 'mm'), F('Pression', p, 'bar'), F('Débit (hydraulique)', Q, 'L/min'), F('Course', c, 'mm'), F('Cycles par minute', cyc), r1,
+          <tr><td>Consommation d'air (pneumatique)</td><td>${fmt(air, 2)} NL/cycle — ${fmt(air * cy, 1)} NL/min</td></tr></table>
+          <div class="note">F = p × π·D²/4 (1 bar = 0,1 N/mm²) ; v = Q / S ; P = p·Q/600 (kW, bar, L/min) ; air = (S + S<sub>annulaire</sub>) × course × (p + 1,013)/1,013. Efforts théoriques (sans frottement : comptez 85 à 90 % en pratique).</div>`;
+      });
+      const calc2 = safe(r2, () => {
+        const Qv = nn(Q, 'Débit'), dv = pos(di, 'Ø intérieur du tube'), Lv = nn(Lp, 'Longueur de tube'), nuv = pos(nu, 'Viscosité'), rv = pos(rho, 'Masse volumique');
+        const r = pipeLoss(Qv, dv, Lv, nuv, rv);
+        const regime = r.Re < 2300 ? 'laminaire' : r.Re < 1e5 ? 'turbulent' : 'turbulent (Blasius hors domaine, valeur approchée)';
+        r2.innerHTML = `<table class="tbl"><tr><td><b>Vitesse dans le tube</b></td><td><b>${fmt(r.v, 2)} m/s</b></td></tr><tr><td>Nombre de Reynolds</td><td>${fmt(r.Re, 0)} (${regime})</td></tr><tr><td><b>Perte de charge</b></td><td><b>${fmt(r.dp, 3)} bar</b> sur ${fmt(Lv, 1)} m</td></tr></table>
+          <div class="note">v = Q / (π·d²/4) ; Re = v·d/ν ; λ = 64/Re (laminaire) ou 0,3164·Re<sup>−0,25</sup> (Blasius, tube lisse) ; Δp = λ·(L/d)·ρ·v²/2, tube droit sans les raccords. Vitesses usuelles : aspiration 0,5 à 1,5 m/s, retour 2 à 4 m/s, pression 3 à 6 m/s. Huile ISO VG 46 : ν = 46 mm²/s à 40 °C.</div>`;
+      });
+      on([D, d, p, Q, c, cyc], calc1); on([Q, di, Lp, nu, rho], calc2);
+      body.append(F('Alésage du vérin', D, 'mm'), F('Ø de la tige', d, 'mm'), F('Pression', p, 'bar'), F('Débit (hydraulique)', Q, 'L/min'), F('Course', c, 'mm'), F('Cycles par minute', cyc, '/min'), r1,
+        E('h4', {}, 'Tuyauterie hydraulique (débit Q ci-dessus)'), F('Ø intérieur du tube', di, 'mm'), F('Longueur de tube', Lp, 'm'), F('Viscosité cinématique ν', nu, 'mm²/s'), F('Masse volumique ρ', rho, 'kg/m³'), r2,
         E('div', { class: 'btnrow' }, E('button', { class: 'btn', onclick: () => { this.closeModal(); this.libSearch('vérin'); } }, 'Vérins ISO 15552 au catalogue'), E('button', { class: 'btn', onclick: () => { this.closeModal(); this.libSearch('moteur'); } }, 'Moteurs IEC au catalogue')));
-      calc();
+      calc1(); calc2();
     } else {
-      const rows = Object.entries(THREADS).map(([k, v]) => `<tr><td><b>${k}</b></td><td>${fmt(v[0], 2)}</td><td>${fmt(v[1], 1)}</td><td>${fmt(v[2], 1)}</td><td>${fmt(v[3], 1)} × ${fmt(v[4], 1)}</td><td>${v[5]}</td></tr>`).join('');
-      out.innerHTML = `<table class="tbl"><tr><th>Filet</th><th>Pas</th><th>Ø foret taraudage</th><th>Ø passage (moyen)</th><th>Lamage CHC Ø × prof.</th><th>Couple 8.8 (N·m)*</th></tr>${rows}</table><div class="note">* Couple de serrage indicatif pour vis classe 8.8, frottement µ ≈ 0,14 (lubrification légère). Vérifiez selon votre application.</div>`;
+      const dn = num(12), P = num(1.75), r1 = E('div');
+      const calc = safe(r1, () => {
+        const d = pos(dn, 'Ø nominal'), pv = pos(P, 'Pas', { max: d / 2 });
+        const t = threadInfo(d, pv), key = 'M' + fmtIn(d);
+        const kind = THREADS[key]?.[0] === pv ? ' (pas gros ISO 261)' : FINE_PITCH[key]?.includes(pv) ? ' (pas fin ISO 261)' : '';
+        r1.innerHTML = `<table class="tbl"><tr><td><b>Ø de perçage avant taraudage</b></td><td><b>${fmt(t.drill, 2)} mm</b></td></tr><tr><td>Section résistante A<sub>s</sub></td><td>${fmt(t.As, 1)} mm²</td></tr><tr><td>Ø sur flancs d<sub>2</sub></td><td>${fmt(t.d2, 3)} mm</td></tr><tr><td>Ø à fond de filet de la vis d<sub>3</sub></td><td>${fmt(t.d3, 3)} mm</td></tr><tr><td>Ø intérieur de l'écrou D<sub>1</sub></td><td>${fmt(t.D1, 3)} mm</td></tr></table>
+          <div class="note">M${fmtIn(d)} × ${fmtIn(pv)}${kind} — profil métrique ISO 68-1 : perçage ≈ d − P ; A<sub>s</sub> = π/4 × (d − 0,9382·P)² ; d<sub>2</sub> = d − 0,6495·P ; d<sub>3</sub> = d − 1,2269·P ; D<sub>1</sub> = d − 1,0825·P.</div>`;
+      });
+      dn.addEventListener('input', () => { const k = 'M' + fmtIn(evalNum(dn.value) ?? 0); if (THREADS[k]) P.value = fmtIn(THREADS[k][0]); });
+      on([dn, P], calc);
+      const rows = Object.entries(THREADS).map(([k, v]) => `<tr><td><b>${k}</b></td><td>${fmt(v[0], 2)}</td><td>${fmt(v[1], 2)}</td><td>${(FINE_PITCH[k] || []).map((f) => `${fmt(f, 2)} → Ø ${fmt(threadInfo(+k.slice(1), f).drill, 2)}`).join('<br>')}</td><td>${fmt(threadInfo(+k.slice(1), v[0]).As, 1)}</td><td>${fmt(v[2], 1)}</td><td>${fmt(v[3], 1)} × ${fmt(v[4], 1)}</td><td>${fmt(v[5], 1)}</td></tr>`).join('');
+      body.append(E('h4', {}, 'Filetage métrique quelconque'), F('Ø nominal d', dn, 'mm'), F('Pas P', P, 'mm'), r1, E('h4', {}, 'Tableau des filetages courants'));
+      out.innerHTML = `<table class="tbl"><tr><th>Filet</th><th>Pas gros</th><th>Ø foret taraudage</th><th>Pas fin → Ø foret</th><th>A<sub>s</sub> (mm²)</th><th>Ø passage (moyen)</th><th>Lamage CHC Ø × prof.</th><th>Couple 8.8 (N·m)*</th></tr>${rows}</table><div class="note">Pas selon ISO 261, perçage de passage série moyenne ISO 273, lamages pour vis CHC ISO 4762.<br>* Couple de serrage indicatif pour vis classe 8.8, frottement µ ≈ 0,14 (lubrification légère). Vérifiez selon votre application.</div>`;
+      calc();
     }
-    this.modal(E('div', { style: 'min-width:520px' }, E('h2', { html: icon('calc', 22) + 'Calculateurs d\'atelier' }), head, body, out,
-      E('div', { class: 'actions' }, E('button', { class: 'btn', onclick: () => this.closeModal() }, 'Fermer'))));
+    const copy = () => {
+      const box = $('#modal .box'), lines = [`FormaCAD — ${tabs.find(([k]) => k === tab)[1]}`];
+      for (const el of box.querySelectorAll('h4, .field, table.tbl tr, .calc-out > p, .errbox')) {
+        if (el.closest('[style*="display: none"]')) continue;
+        if (el.tagName === 'H4') lines.push('', el.textContent);
+        else if (el.classList.contains('field')) {
+          const i = el.querySelector('input, select');
+          const v = i.type === 'checkbox' ? (i.checked ? 'oui' : 'non') : i.value;
+          lines.push(`${el.firstChild.textContent} : ${v} ${el.lastChild.textContent}`.trim());
+        } else if (el.tagName === 'TR') lines.push([...el.cells].map((c) => c.innerText.trim().replace(/\s+/g, ' ')).join('\t'));
+        else lines.push(el.innerText.trim());
+      }
+      const txt = lines.join('\n');
+      const done = () => this.toast('Résultats copiés dans le presse-papiers');
+      const fallback = () => { const ta = E('textarea', { style: 'position:fixed;opacity:0' }); ta.value = txt; document.body.append(ta); ta.select(); const ok = document.execCommand('copy'); ta.remove(); ok ? done() : this.toast('Copie impossible dans ce navigateur', true); };
+      if (navigator.clipboard?.writeText) navigator.clipboard.writeText(txt).then(done, fallback); else fallback();
+    };
+    this.modal(E('div', { class: 'calc-dlg', style: 'min-width:520px' }, E('h2', { html: icon('calc', 22) + 'Calculateurs d\'atelier' }), head, body, out,
+      E('div', { class: 'actions' }, E('button', { class: 'btn', title: 'Copier les données et résultats (collables dans Excel ou un courriel)', onclick: copy }, 'Copier les résultats'), E('button', { class: 'btn', onclick: () => this.closeModal() }, 'Fermer'))));
   }
 
   // ================================================================ guides pas à pas
