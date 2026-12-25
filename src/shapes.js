@@ -149,66 +149,121 @@ export function orientAxis(g, axis) {
   return g;
 }
 
-const P = (k, label, def, extra = {}) => ({ k, label, def, unit: 'mm', min: 0, ...extra });
+const P = (k, label, def, extra = {}) => ({ k, label, def, unit: 'mm', min: 0.1, ...extra });
+const P0 = (k, label, def, extra = {}) => P(k, label, def, { min: 0, ...extra });
+
+/** Rectangle à coins arrondis : aire exacte (coins en quart de cercle) */
+const rrArea = (l, w, r) => l * w - (4 - Math.PI) * r * r;
 
 export const BASIC = {
   box: {
     label: 'Bloc', icon: 'box',
-    params: [P('l', 'Longueur (X)', 100), P('w', 'Largeur (Y)', 60), P('h', 'Hauteur (Z)', 20), P('r', 'Congé des arêtes', 0)],
-    build: (p) => {
-      const r = Math.min(p.r || 0, p.l / 2 - 0.01, p.w / 2 - 0.01, p.h / 2 - 0.01);
-      return (r > 0.01 ? new RoundedBoxGeometry(p.l, p.w, p.h, 4, r) : new THREE.BoxGeometry(p.l, p.w, p.h)).translate(0, 0, p.h / 2);
-    },
+    params: [P('l', 'Longueur (X)', 100), P('w', 'Largeur (Y)', 60), P('h', 'Hauteur (Z)', 20), P0('r', 'Congé des arêtes', 0)],
+    fix: (p) => { p.r = Math.min(p.r, p.l / 2 - 0.01, p.w / 2 - 0.01, p.h / 2 - 0.01); if (p.r <= 0.01) p.r = 0; },
+    build: (p) => (p.r > 0 ? new RoundedBoxGeometry(p.l, p.w, p.h, 4, p.r) : new THREE.BoxGeometry(p.l, p.w, p.h)).translate(0, 0, p.h / 2),
+    // bloc arrondi = somme de Minkowski d'un bloc intérieur (a, b, c) et d'une sphère r
+    volume: (p) => { const r = p.r, a = p.l - 2 * r, b = p.w - 2 * r, c = p.h - 2 * r; return a * b * c + 2 * r * (a * b + b * c + c * a) + Math.PI * r * r * (a + b + c) + (4 / 3) * Math.PI * r ** 3; },
   },
   cylinder: {
     label: 'Cylindre', icon: 'cylinder',
-    params: [P('d', 'Diamètre', 40), P('h', 'Hauteur', 50), P('c', 'Chanfrein des bords (45°)', 0)],
+    params: [P('d', 'Diamètre', 40), P('h', 'Hauteur', 50), P0('c', 'Chanfrein des bords (45°)', 0)],
+    fix: (p) => { p.c = Math.min(p.c, p.d / 2 - 0.01, p.h / 2 - 0.01); if (p.c <= 0.01) p.c = 0; },
     build: (p) => {
-      const R = p.d / 2, c = Math.min(p.c || 0, R - 0.01, p.h / 2 - 0.01);
-      if (c <= 0.01) return cyl(R, p.h, 0, 64);
+      const R = p.d / 2, c = p.c;
+      if (c <= 0) return cyl(R, p.h, 0, 64);
       return lathe([[0, 0], [R - c, 0], [R, c], [R, p.h - c], [R - c, p.h], [0, p.h]], 64);
     },
+    // chanfrein : anneau triangulaire (aire c²/2, centre de gravité à R - c/3) enlevé aux deux bouts (Guldin)
+    volume: (p) => Math.PI * (p.d / 2) ** 2 * p.h - 2 * 2 * Math.PI * (p.d / 2 - p.c / 3) * (p.c * p.c / 2),
   },
   tube: {
     label: 'Tube', icon: 'tube',
-    params: [P('de', 'Ø extérieur', 40), P('di', 'Ø intérieur', 30), P('h', 'Hauteur', 50)],
-    build: (p) => prism(makeShape(circlePts(p.de / 2, 64), [circlePts(Math.min(p.di, p.de * 0.99) / 2, 64)]), p.h),
+    params: [P('de', 'Ø extérieur', 40), P0('di', 'Ø intérieur', 30), P('h', 'Hauteur', 50)],
+    fix: (p) => { p.di = Math.min(p.di, p.de - 0.2); if (p.di < 0.1) p.di = 0; },
+    build: (p) => (p.di > 0 ? prism(makeShape(circlePts(p.de / 2, 64), [circlePts(p.di / 2, 64)]), p.h) : cyl(p.de / 2, p.h, 0, 64)),
+    volume: (p) => (Math.PI / 4) * (p.de ** 2 - p.di ** 2) * p.h,
   },
   cone: {
     label: 'Cône', icon: 'cone',
-    params: [P('d1', 'Ø bas', 40), P('d2', 'Ø haut', 0), P('h', 'Hauteur', 50)],
+    params: [P0('d1', 'Ø bas', 40), P0('d2', 'Ø haut', 0), P('h', 'Hauteur', 50)],
+    fix: (p) => { if (p.d1 < 0.1 && p.d2 < 0.1) p.d1 = 0.1; },
     build: (p) => cone(p.d1 / 2, p.d2 / 2, p.h, 0, 64),
+    volume: (p) => { const a = p.d1 / 2, b = p.d2 / 2; return (Math.PI * p.h / 3) * (a * a + a * b + b * b); },
   },
   sphere: {
     label: 'Sphère', icon: 'sphere',
     params: [P('d', 'Diamètre', 40)],
     build: (p) => new THREE.SphereGeometry(p.d / 2, 48, 32).translate(0, 0, p.d / 2),
+    volume: (p) => (Math.PI / 6) * p.d ** 3,
   },
   torus: {
     label: 'Tore', icon: 'torus',
     params: [P('D', 'Ø moyen', 60), P('d', 'Ø section', 10)],
+    fix: (p) => { p.d = Math.min(p.d, p.D * 0.999); }, // section plus grande que le Ø moyen : tore auto-sécant
     build: (p) => new THREE.TorusGeometry(p.D / 2, p.d / 2, 32, 96).translate(0, 0, p.d / 2),
+    volume: (p) => 2 * Math.PI * Math.PI * (p.D / 2) * (p.d / 2) ** 2,
   },
   wedge: {
     label: 'Coin / rampe', icon: 'wedge',
     params: [P('l', 'Longueur (X)', 100), P('w', 'Largeur (Y)', 50), P('h', 'Hauteur (Z)', 40)],
     build: (p) => prism(makeShape([[-p.l / 2, 0], [p.l / 2, 0], [-p.l / 2, p.h]]), p.w).rotateX(Math.PI / 2).translate(0, p.w / 2, 0),
+    volume: (p) => (p.l * p.h / 2) * p.w,
   },
   plate: {
     label: 'Plaque percée', icon: 'plate',
-    params: [P('l', 'Longueur (X)', 120), P('w', 'Largeur (Y)', 80), P('h', 'Épaisseur', 8), P('r', 'Rayon des coins', 5),
-      P('hd', 'Ø des 4 trous', 9), P('m', 'Distance trous / bord', 10),
-      { k: 'edge', label: 'Arêtes haut / bas', def: 'Aucun', options: ['Aucun', 'Congé', 'Chanfrein'] }, P('er', 'Taille congé / chanfrein', 1)],
+    params: [P('l', 'Longueur (X)', 120), P('w', 'Largeur (Y)', 80), P('h', 'Épaisseur', 8), P0('r', 'Rayon des coins', 5),
+      P0('hd', 'Ø des 4 trous', 9), P0('m', 'Distance trous / bord', 10),
+      { k: 'edge', label: 'Arêtes haut / bas', def: 'Aucun', options: ['Aucun', 'Congé', 'Chanfrein'] }, P0('er', 'Taille congé / chanfrein', 1)],
+    fix: (p) => { p.r = Math.min(p.r, p.l / 2, p.w / 2); },
+    warn: (p) => (p.hd > 0 && !plateHolesFit(p) ? 'Les 4 trous ne tiennent pas dans la plaque (Ø trop grand ou distance au bord trop petite) : ils sont ignorés.' : null),
     build: (p) => {
       const holes = [];
-      if (p.hd > 0) {
+      if (p.hd > 0 && plateHolesFit(p)) {
         const x = p.l / 2 - p.m, y = p.w / 2 - p.m;
         for (const [sx, sy] of [[1, 1], [-1, 1], [-1, -1], [1, -1]]) holes.push(circlePts(p.hd / 2, 32, sx * x, sy * y).reverse());
       }
       return prismEdges(makeShape(roundRectPts(p.l, p.w, p.r), holes), p.h, p.edge, p.er);
     },
+    volume: (p) => (p.edge && p.edge !== 'Aucun' && p.er > 0.01 ? null : (rrArea(p.l, p.w, p.r) - (p.hd > 0 && plateHolesFit(p) ? Math.PI * p.hd * p.hd : 0)) * p.h),
   },
 };
+
+/** Les 4 trous de la plaque restent dans la matière et ne se chevauchent pas */
+function plateHolesFit(p) {
+  const R = p.hd / 2, x = p.l / 2 - p.m, y = p.w / 2 - p.m;
+  if (p.m - R < 0.2 || x - R < 0.1 || y - R < 0.1) return false;
+  // près d'un coin arrondi : le trou doit rester à l'intérieur de l'arc
+  if (p.r > 0 && x > p.l / 2 - p.r && y > p.w / 2 - p.r) {
+    const cx = p.l / 2 - p.r, cy = p.w / 2 - p.r;
+    if (Math.hypot(x - cx, y - cy) + R > p.r - 0.2) return false;
+  }
+  return true;
+}
+
+/**
+ * Paramètres d'un volume de base rendus sûrs : valeurs non numériques remplacées par la valeur par défaut,
+ * minimums respectés, combinaisons impossibles corrigées (jamais de NaN dans la géométrie).
+ */
+export function basicParams(type, src = {}) {
+  const def = BASIC[type];
+  const p = {};
+  for (const d of def.params) {
+    const v = src[d.k];
+    if (d.options) { p[d.k] = d.options.includes(v) ? v : d.def; continue; }
+    const n = typeof v === 'number' ? v : parseFloat(String(v ?? '').replace(',', '.'));
+    p[d.k] = Number.isFinite(n) ? Math.min(1e6, Math.max(d.min ?? 0, n)) : d.def;
+  }
+  def.fix?.(p);
+  return p;
+}
+
+/** Volume exact (mm³) d'un volume de base, ou null s'il n'a pas de formule simple */
+export function basicVolume(type, src) {
+  const def = BASIC[type];
+  if (!def?.volume) return null;
+  const v = def.volume(basicParams(type, src));
+  return Number.isFinite(v) && v > 0 ? v : null;
+}
 
 /** Cordon de soudure (représentation) : gorge a, longueur L, le long de +X */
 export function buildWeld(p) {
@@ -226,13 +281,31 @@ export const HOLE_PRESETS = {
 };
 
 export function buildHole(p) {
-  const depth = p.through ? 5000 : p.depth;
+  // outil d'un seul tenant (profil tourné) : deux cylindres superposés faussent le booléen (faces internes parasites)
+  const r = Math.max(0.05, p.d / 2);
+  const depth = p.through ? 5000 : Math.max(0.1, p.depth);
   const eps = 0.05;
-  const parts = [cyl(p.d / 2, depth + eps, -depth, 48)];
-  if (p.kind === 'lamage' && p.D2 > p.d) parts.push(cyl(p.D2 / 2, p.h2 + eps, -p.h2, 48));
-  if (p.kind === 'fraisage' && p.D2 > p.d) {
-    const hc = (p.D2 - p.d) / 2; // fraisure à 90°
-    parts.push(cone(p.d / 2, p.D2 / 2 + eps, hc + eps, -hc, 48));
-  }
-  return merge(parts);
+  const prof = [[0, eps]];
+  const R2 = (p.D2 || 0) / 2;
+  if (p.kind === 'lamage' && R2 > r + 0.01 && p.h2 > 0.01) {
+    const h2 = Math.min(p.h2, depth);
+    prof.push([R2, eps], [R2, -h2], [r, -h2]);
+  } else if (p.kind === 'fraisage' && R2 > r + 0.01) {
+    const hc = Math.min(R2 - r, depth - 0.01); // fraisure à 90°
+    prof.push([R2 + eps, eps], [R2 - hc, -hc]);
+    if (R2 - hc > r + 1e-6) prof.push([r, -hc]);
+  } else prof.push([r, eps]);
+  prof.push([r, -depth], [0, -depth]);
+  return lathe(prof.reverse(), 48);
+}
+
+/** Volume exact (mm³) enlevé par un perçage entièrement dans la matière (ou null) */
+export function holeVolume(p, thickness = null) {
+  const r = p.d / 2, R2 = (p.D2 || 0) / 2;
+  const depth = p.through ? thickness : p.depth;
+  if (depth == null) return null;
+  let v = Math.PI * r * r * depth;
+  if (p.kind === 'lamage' && R2 > r && p.h2 > 0) v += Math.PI * (R2 * R2 - r * r) * Math.min(p.h2, depth);
+  if (p.kind === 'fraisage' && R2 > r) { const hc = R2 - r; v += (Math.PI * hc / 3) * (R2 * R2 + R2 * r + r * r) - Math.PI * r * r * hc; }
+  return v;
 }

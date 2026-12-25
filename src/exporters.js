@@ -33,7 +33,7 @@ export class DxfWriter {
   toString() {
     const o = [];
     const P = (...a) => { for (let i = 0; i < a.length; i += 2) o.push(String(a[i]), String(a[i + 1])); };
-    P(0, 'SECTION', 2, 'HEADER', 9, '$ACADVER', 1, 'AC1009', 9, '$INSUNITS', 70, 4, 9, '$MEASUREMENT', 70, 1, 0, 'ENDSEC');
+    P(0, 'SECTION', 2, 'HEADER', 9, '$ACADVER', 1, 'AC1009', 9, '$DWGCODEPAGE', 3, 'ANSI_1252', 9, '$INSUNITS', 70, 4, 9, '$MEASUREMENT', 70, 1, 0, 'ENDSEC');
     P(0, 'SECTION', 2, 'TABLES');
     P(0, 'TABLE', 2, 'LTYPE', 70, 2);
     P(0, 'LTYPE', 2, 'CONTINUOUS', 70, 0, 3, 'Solid line', 72, 65, 73, 0, 40, 0);
@@ -45,7 +45,8 @@ export class DxfWriter {
     P(0, 'SECTION', 2, 'ENTITIES');
     for (let i = 0; i < this.ents.length; i++) o.push(String(this.ents[i]));
     P(0, 'ENDSEC', 0, 'EOF');
-    return o.join('\r\n') + '\r\n';
+    // caractères non ASCII (accents, °, Ø…) en séquences \U+XXXX : lisibles par AutoCAD, LibreCAD, ezdxf quel que soit l'encodage
+    return o.join('\r\n').replace(/[^\x00-\x7f]/g, (c) => '\\U+' + c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')) + '\r\n';
   }
 }
 
@@ -161,7 +162,76 @@ export function featureEdges(geom, { angle = 25, dir = null } = {}) {
     }
     if (keep) segs3.push([new THREE.Vector3().fromBufferAttribute(pos, e[0]), new THREE.Vector3().fromBufferAttribute(pos, e[1])]);
   }
-  return segs3;
+  // fusion des segments colinéaires qui se recouvrent ou se prolongent (arêtes redécoupées par les booléens)
+  return mergeCollinear(segs3.map(([p, q]) => [p.x, p.y, p.z, q.x, q.y, q.z]), 3, cell * 1e-3)
+    .map((s) => [new THREE.Vector3(s[0], s[1], s[2]), new THREE.Vector3(s[3], s[4], s[5])]);
+}
+
+/**
+ * Fusionne les segments colinéaires (dimension 2 ou 3) qui se recouvrent ou se touchent.
+ * segs : [[x1,y1,(z1),x2,y2,(z2)]…] ; tol : tolérance de position.
+ */
+export function mergeCollinear(segs, dim = 2, tol = 1e-4) {
+  // deux passes avec des grilles décalées d'une demi-case : les segments à cheval sur une limite de case sont aussi fusionnés
+  const merged = mergePass(mergePass(segs, dim, tol, 0), dim, tol, 0.5);
+  // miettes : segments très courts posés sur un segment plus long (direction trop bruitée pour la fusion)
+  const short = 50 * tol, c = short;
+  const len = (s) => Math.hypot(...s.slice(dim).map((v, i) => v - s[i]));
+  const grid = new Map();
+  const cellsOf = (s, cb) => {
+    const lo = [], hi = [];
+    for (let i = 0; i < dim; i++) { lo.push(Math.floor((Math.min(s[i], s[dim + i]) - tol) / c)); hi.push(Math.floor((Math.max(s[i], s[dim + i]) + tol) / c)); }
+    let n = 1; for (let i = 0; i < dim; i++) n *= hi[i] - lo[i] + 1;
+    if (n > 64) return false;
+    const rec = (i, key) => { if (i === dim) return cb(key.join(',')); for (let k = lo[i]; k <= hi[i]; k++) rec(i + 1, [...key, k]); };
+    rec(0, []);
+    return true;
+  };
+  const isShort = merged.map((s) => len(s) < short);
+  if (!isShort.some(Boolean)) return merged;
+  merged.forEach((s, i) => { if (!isShort[i]) cellsOf(s, (k) => (grid.get(k) || grid.set(k, []).get(k)).push(s)); });
+  const distTo = (p, s) => {
+    const d = s.slice(dim).map((v, i) => v - s[i]), l2 = d.reduce((a, v) => a + v * v, 0);
+    const t = Math.max(0, Math.min(1, d.reduce((a, v, i) => a + v * (p[i] - s[i]), 0) / (l2 || 1)));
+    return Math.hypot(...p.map((v, i) => v - (s[i] + t * d[i])));
+  };
+  return merged.filter((s, i) => {
+    if (!isShort[i]) return true;
+    const a = s.slice(0, dim), b = s.slice(dim), m = a.map((v, k) => (v + b[k]) / 2);
+    const key = m.map((v) => Math.floor(v / c)).join(',');
+    for (const o of grid.get(key) || []) if (distTo(a, o) < tol * 5 && distTo(b, o) < tol * 5) return false;
+    return true;
+  });
+}
+function mergePass(segs, dim, tol, shift) {
+  const lines = new Map(), out = [];
+  const qd = 2e-4, qp = Math.max(tol * 20, 1e-4);
+  for (const s of segs) {
+    const a = s.slice(0, dim), b = s.slice(dim);
+    let d = b.map((v, i) => v - a[i]);
+    const L = Math.hypot(...d);
+    if (L < tol) continue;
+    d = d.map((v) => v / L);
+    let k0 = 0; for (let i = 1; i < dim; i++) if (Math.abs(d[i]) > Math.abs(d[k0]) + 1e-9) k0 = i; // signe fixé par la plus grande composante
+    if (d[k0] < 0) d = d.map((v) => -v);
+    const ta = a.reduce((acc, v, i) => acc + v * d[i], 0), tb = b.reduce((acc, v, i) => acc + v * d[i], 0);
+    const foot = a.map((v, i) => v - ta * d[i]); // point de la droite le plus proche de l'origine
+    const key = d.map((v) => Math.round(v / qd + shift)).join(',') + '|' + foot.map((v) => Math.round(v / qp + shift)).join(',');
+    let l = lines.get(key);
+    if (!l) lines.set(key, (l = { d, foot, iv: [] }));
+    l.iv.push([Math.min(ta, tb), Math.max(ta, tb)]);
+  }
+  for (const { d, foot, iv } of lines.values()) {
+    iv.sort((x, y) => x[0] - y[0]);
+    let [c0, c1] = iv[0];
+    const emit = () => out.push([...foot.map((v, i) => v + c0 * d[i]), ...foot.map((v, i) => v + c1 * d[i])]);
+    for (let i = 1; i < iv.length; i++) {
+      if (iv[i][0] <= c1 + tol) c1 = Math.max(c1, iv[i][1]);
+      else { emit(); [c0, c1] = iv[i]; }
+    }
+    emit();
+  }
+  return out;
 }
 /**
  * Calcule les arêtes vives + silhouettes de chaque corps, projetées dans le plan de vue.
@@ -215,8 +285,8 @@ export function projectView(bodies, viewName, { hidden = true, angle = 25 } = {}
     pb.minY = Math.min(pb.minY, s[1], s[3]); pb.maxY = Math.max(pb.maxY, s[1], s[3]);
   }
   if (!isFinite(pb.minX)) Object.assign(pb, { minX: 0, minY: 0, maxX: 1, maxY: 1 });
-  const vis = dedupe(visible);
-  return { visible: vis, hidden: removeCovered(dedupe(hid), vis), bbox: pb };
+  const vis = mergeCollinear(dedupe(visible), 2, eps * 0.1);
+  return { visible: vis, hidden: mergeCollinear(removeCovered(dedupe(hid), vis), 2, eps * 0.1), bbox: pb };
 }
 
 /** Supprime les traits cachés superposés à un trait visible */
@@ -250,35 +320,51 @@ function dedupe(segs) {
   return out;
 }
 
-/** Disposition des vues sur une planche (méthode européenne) */
+/** Disposition des vues sur une planche (méthode européenne, ISO 128 méthode E) */
 export function layoutDrawing(bodies, viewNames, opts = {}) {
-  const gap = opts.gap ?? 30;
   const res = {};
-  for (const v of viewNames) res[v] = projectView(bodies, v, opts);
+  // pas de traits cachés sur la vue isométrique (usage courant, plus lisible)
+  for (const v of viewNames) res[v] = v === 'Isométrique' ? { ...projectView(bodies, v, { ...opts, hidden: true }), hidden: [] } : projectView(bodies, v, opts);
+  return arrangeViews(res, viewNames, opts.gap ?? 30);
+}
+
+/** Place les vues calculées avec un écart donné (unités modèle) */
+function arrangeViews(res, viewNames, gap) {
   const W = (v) => res[v].bbox.maxX - res[v].bbox.minX, H = (v) => res[v].bbox.maxY - res[v].bbox.minY;
   const placed = [];
   const has = (v) => viewNames.includes(v);
-  // vue de face au centre-haut, vue de dessus en dessous, vue de gauche à droite (projection européenne)
+  // vue de face en haut à gauche, vue de dessus EN DESSOUS, vue de gauche À DROITE (projection européenne)
   const place = (v, x, y) => placed.push({ name: v, ox: x - res[v].bbox.minX, oy: y - res[v].bbox.minY, data: res[v], w: W(v), h: H(v) });
-  let x0 = 0, y0 = 0;
   const main = has('Face') ? 'Face' : viewNames[0];
-  const topH = has('Dessus') ? H('Dessus') + gap : 0;
-  place(main, x0, y0 + topH);
-  if (has('Dessus') && main !== 'Dessus') place('Dessus', x0, y0);
-  let xr = x0 + W(main) + gap;
-  for (const side of ['Gauche', 'Droite']) if (has(side) && side !== main) { place(side, xr, y0 + topH); xr += W(side) + gap; }
-  for (const v of viewNames) {
-    if (placed.find((p) => p.name === v)) continue;
-    place(v, xr, y0 + topH);
-    xr += W(v) + gap;
+  const topH = has('Dessus') && main !== 'Dessus' ? H('Dessus') + gap : 0;
+  place(main, 0, topH);
+  if (topH) place('Dessus', 0, 0);
+  let xr = W(main) + gap;
+  for (const side of ['Gauche', 'Droite']) if (has(side) && side !== main) { place(side, xr, topH); xr += W(side) + gap; }
+  const extras = viewNames.filter((v) => !placed.find((p) => p.name === v));
+  const nBase = placed.length;
+  for (const v of extras) { place(v, xr, topH); xr += W(v) + gap; }
+  const bounds = () => {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of placed) { minX = Math.min(minX, p.ox + p.data.bbox.minX); minY = Math.min(minY, p.oy + p.data.bbox.minY); maxX = Math.max(maxX, p.ox + p.data.bbox.maxX); maxY = Math.max(maxY, p.oy + p.data.bbox.maxY); }
+    return { minX, minY, maxX, maxY, w: maxX - minX, h: maxY - minY };
+  };
+  // variante plus compacte : vue isométrique (ou vue libre) dans le coin libre, à droite de la vue de dessus
+  if (topH && extras.length === 1) {
+    const row = bounds(), v = extras[0];
+    const saved = placed.splice(nBase);
+    place(v, W('Dessus') + gap * 1.5, H('Dessus') - H(v)); // haut aligné sur la vue de dessus
+    const quad = bounds();
+    // garde la variante la plus proche du format paysage (≈ √2)
+    if (Math.max(quad.w / 1.414, quad.h) >= Math.max(row.w / 1.414, row.h)) { placed.splice(nBase); placed.push(...saved); }
   }
-  let maxX = 0, maxY = 0;
-  for (const p of placed) { maxX = Math.max(maxX, p.ox + p.data.bbox.maxX); maxY = Math.max(maxY, p.oy + p.data.bbox.maxY); }
-  return { views: placed, width: maxX, height: maxY };
+  const bb = bounds();
+  for (const p of placed) { p.ox -= bb.minX; p.oy -= bb.minY; }
+  return { views: placed, width: bb.w, height: bb.h, res, names: viewNames };
 }
 
 export const PAPERS = { 'A4': [297, 210], 'A3': [420, 297], 'A2': [594, 420], 'A1': [841, 594], 'A0': [1189, 841] };
-const SCALES = [10, 5, 2, 1, 1 / 2, 1 / 5, 1 / 10, 1 / 20, 1 / 50, 1 / 100, 1 / 200, 1 / 500];
+export const SCALES = [10, 5, 2, 1, 1 / 2, 1 / 5, 1 / 10, 1 / 20, 1 / 50, 1 / 100, 1 / 200, 1 / 500];
 const fmtDim = (v) => (Math.round(v * 100) / 100).toString().replace('.', ',');
 export const scaleLabel = (s) => (s >= 1 ? `${s}:1` : `1:${Math.round(1 / s)}`);
 
@@ -296,6 +382,7 @@ export function drawingPrims(layout, opts = {}) {
   const bomRows = bom && bom.length ? bom : null;
   if (paper === 'Aucun' || !PAPERS[paper]) {
     s = 1;
+    if (layout.res) layout = arrangeViews(layout.res, layout.names, Math.max(30, Math.max(2.5, Math.min(10, layout.width / 80)) * 7));
     const m = Math.max(20, layout.width * 0.08);
     th = Math.max(2.5, Math.min(10, layout.width / 80));
     PW = layout.width + 2 * m; PH = layout.height + 2 * m + (title ? m : 0);
@@ -305,13 +392,33 @@ export function drawingPrims(layout, opts = {}) {
     [PW, PH] = PAPERS[paper];
     th = paper === 'A4' ? 2.5 : 3.5;
     const tbW = 180, tbH = 36, rowH = 6;
-    const bomH = bomRows ? (Math.min(bomRows.length, 30) + 1) * rowH : 0;
-    // zone utile : cadre moins le cartouche (+ nomenclature) en bas à droite
     const fx0 = 20, fy0 = 10, fx1 = PW - 10, fy1 = PH - 10;
-    const availW = fx1 - fx0 - 20, availH = fy1 - fy0 - tbH - bomH - 25;
-    s = SCALES.find((k) => layout.width * k <= availW && layout.height * k <= Math.max(availH, (fy1 - fy0) * 0.45)) || SCALES[SCALES.length - 1];
-    ox = fx0 + 10 + (availW - layout.width * s) / 2;
-    oy = fy0 + tbH + bomH + 15 + Math.max(0, (availH - layout.height * s) / 2);
+    // nomenclature limitée à la hauteur du cadre (une ligne réservée pour le renvoi au CSV)
+    const maxRows = Math.max(1, Math.min(30, Math.floor((fy1 - fy0 - tbH) / rowH) - 2));
+    const bomH = bomRows ? (Math.min(bomRows.length, maxRows) + 1) * rowH : 0;
+    // écart entre vues en mm papier (place pour les cotes et les noms de vues), converti à chaque échelle
+    const gapP = Math.max(20, th * 7);
+    const lay = (k) => (layout.res ? arrangeViews(layout.res, layout.names, gapP / k) : layout);
+    // zone A : au-dessus du cartouche (+ nomenclature), toute la largeur ; zone B : à gauche du cartouche, toute la hauteur
+    const zones = [
+      { x: fx0 + 10, y: fy0 + tbH + bomH + 15, w: fx1 - fx0 - 20, h: fy1 - fy0 - tbH - bomH - 25 },
+      { x: fx0 + 10, y: fy0 + 15, w: fx1 - fx0 - tbW - 25, h: fy1 - fy0 - 25 },
+    ].filter((z) => z.w > 20 && z.h > 20);
+    let best = null;
+    for (const z of zones) {
+      const k = SCALES.find((kk) => { const l = lay(kk); return l.width * kk <= z.w && l.height * kk <= z.h; });
+      if (k && (!best || k > best.k)) best = { k, z };
+    }
+    if (opts.scale > 0) {
+      // échelle imposée par l'utilisateur : zone où elle tient, sinon la première
+      const k = opts.scale, l = lay(k);
+      best = { k, z: zones.find((z) => l.width * k <= z.w && l.height * k <= z.h) || zones[0] };
+    }
+    if (!best || !best.z) best = { k: best?.k || SCALES[SCALES.length - 1], z: zones[0] || { x: fx0 + 10, y: fy0 + 15, w: fx1 - fx0 - 20, h: fy1 - fy0 - 25 } };
+    s = best.k;
+    layout = lay(s);
+    ox = best.z.x + (best.z.w - layout.width * s) / 2;
+    oy = best.z.y + Math.max(0, (best.z.h - layout.height * s) / 2);
     rect(fx0, fy0, fx1, fy1, 'CADRE');
     rect(5, 5, PW - 5, PH - 5, 'CADRE');
     // cartouche
@@ -321,7 +428,11 @@ export function drawingPrims(layout, opts = {}) {
     line([x0, y0 + 12], [fx1, y0 + 12], 'CADRE');
     for (const x of [45, 90, 135]) line([x0 + x, y0], [x0 + x, y0 + 12], 'CADRE');
     line([x0 + 120, y0 + 12], [x0 + 120, y0 + 24], 'CADRE');
-    text([x0 + 3, y0 + 28], 6, title || 'Sans titre', 'TEXTE');
+    {
+      const t = title || 'Sans titre', room = tbW - 6 - (fields.masse ? fields.masse.length * 2.8 * 0.6 + 4 : 0);
+      const hT = Math.max(2.5, Math.min(6, room / (t.length * 0.6)));
+      text([x0 + 3, y0 + 28], hT, hT > 2.5 ? t : t.slice(0, Math.floor(room / 1.5)), 'TEXTE');
+    }
     text([x0 + 3, y0 + 18.5], 2.5, 'Société', 'TEXTE'); text([x0 + 3, y0 + 14], 3.2, fields.societe || '', 'TEXTE');
     text([x0 + 123, y0 + 18.5], 2.5, 'Matière', 'TEXTE'); text([x0 + 123, y0 + 14], 3.2, fields.matiere || '', 'TEXTE');
     const cells = [['Dessiné par', fields.auteur || ''], ['Date', fields.date || ''], ['Échelle', scaleLabel(s)], ['Format / Indice', `${paper}  ind. ${fields.indice || 'A'}`]];
@@ -330,7 +441,7 @@ export function drawingPrims(layout, opts = {}) {
     // nomenclature au-dessus du cartouche
     if (bomRows) {
       const cols = [[0, 'Rep.'], [12, 'Qté'], [24, 'Désignation'], [118, 'Matière / norme'], [160, 'Masse']];
-      const rows = bomRows.slice(0, 30);
+      const rows = bomRows.slice(0, maxRows);
       const by0 = y1;
       rect(x0, by0, fx1, by0 + (rows.length + 1) * rowH, 'CADRE');
       for (const [cx] of cols.slice(1)) line([x0 + cx, by0], [x0 + cx, by0 + (rows.length + 1) * rowH], 'CADRE');
@@ -342,7 +453,7 @@ export function drawingPrims(layout, opts = {}) {
         const vals = [r.rep, r.qty, r.name, r.mat, r.mass];
         cols.forEach(([cx], k) => text([x0 + cx + 1.5, yy + 1.8], 2.5, String(vals[k]).slice(0, k === 2 ? 42 : 20), 'TEXTE'));
       });
-      if (bomRows.length > 30) text([x0, by0 + (rows.length + 1) * rowH + 2], 2.5, `… ${bomRows.length - 30} lignes de plus (voir export CSV)`, 'TEXTE');
+      if (bomRows.length > maxRows) text([x0 + 1.5, by0 + (rows.length + 1) * rowH + 2], 2.5, `… ${bomRows.length - maxRows} lignes de plus (voir export CSV)`, 'TEXTE');
     }
   }
   const P = (v, x, y) => [ox + (x + v.ox) * s, oy + (y + v.oy) * s];
@@ -357,12 +468,18 @@ export function drawingPrims(layout, opts = {}) {
       const [ax, ay] = P(v, b.minX, b.maxY), [bx] = P(v, b.maxX, b.maxY);
       const y = ay + off;
       line([ax, y], [bx, y], 'COTES'); line([ax, ay + 1], [ax, y + 1.5], 'COTES'); line([bx, ay + 1], [bx, y + 1.5], 'COTES');
-      line([ax, y], [ax + 2.5, y + 0.8], 'COTES'); line([ax, y], [ax + 2.5, y - 0.8], 'COTES'); line([bx, y], [bx - 2.5, y + 0.8], 'COTES'); line([bx, y], [bx - 2.5, y - 0.8], 'COTES');
-      text([(ax + bx) / 2, y + 0.8], th * 0.9, fmtDim(b.maxX - b.minX), 'COTES', 'middle');
+      // cote courte : flèches à l'extérieur et texte décalé à droite (pas de chevauchement)
+      const tx = fmtDim(b.maxX - b.minX), aw = bx - ax < 7 ? -2.5 : 2.5;
+      line([ax, y], [ax + aw, y + 0.8], 'COTES'); line([ax, y], [ax + aw, y - 0.8], 'COTES'); line([bx, y], [bx - aw, y + 0.8], 'COTES'); line([bx, y], [bx - aw, y - 0.8], 'COTES');
+      if (aw < 0) line([ax - 4, y], [ax, y], 'COTES');
+      if (bx - ax < tx.length * th * 0.9 * 0.6 + 6) { line([bx, y], [bx + 4, y], 'COTES'); text([bx + 4.5, y + 0.8], th * 0.9, tx, 'COTES'); }
+      else text([(ax + bx) / 2, y + 0.8], th * 0.9, tx, 'COTES', 'middle');
       const [cx, cy] = P(v, b.maxX, b.minY), [, dy] = P(v, b.maxX, b.maxY);
       const x = cx + off;
       line([x, cy], [x, dy], 'COTES'); line([cx + 1, cy], [x + 1.5, cy], 'COTES'); line([cx + 1, dy], [x + 1.5, dy], 'COTES');
-      line([x, cy], [x + 0.8, cy + 2.5], 'COTES'); line([x, cy], [x - 0.8, cy + 2.5], 'COTES'); line([x, dy], [x + 0.8, dy - 2.5], 'COTES'); line([x, dy], [x - 0.8, dy - 2.5], 'COTES');
+      const av = dy - cy < 7 ? -2.5 : 2.5;
+      line([x, cy], [x + 0.8, cy + av], 'COTES'); line([x, cy], [x - 0.8, cy + av], 'COTES'); line([x, dy], [x + 0.8, dy - av], 'COTES'); line([x, dy], [x - 0.8, dy - av], 'COTES');
+      if (av < 0) { line([x, cy - 4], [x, cy], 'COTES'); line([x, dy], [x, dy + 4], 'COTES'); }
       text([x + 1.2, (cy + dy) / 2], th * 0.9, fmtDim(b.maxY - b.minY), 'COTES');
     }
   }
@@ -469,7 +586,7 @@ export function toSTL(bodies) {
 }
 
 export function toOBJ(bodies) {
-  const out = ['# FormaCAD – unités : mm', 'mtllib formacad.mtl'];
+  const out = ['# FormaCAD - unites : mm'];
   let base = 1;
   for (const b of bodies) {
     const g = mergeVertices(b.geom.clone().deleteAttribute('normal'), 1e-5);
@@ -511,7 +628,151 @@ export async function toGLB(bodies) {
   return new Promise((res, rej) => new GLTFExporter().parse(scene, res, rej, { binary: true }));
 }
 
-/** STEP AP214 en B-rep à facettes (lisible par SolidWorks, FreeCAD, Fusion, TopSolid, CATIA…) */
+/** 3MF (impression 3D : unités mm, une pièce par corps, couleurs) */
+export async function to3MF(bodies) {
+  const { zipSync, strToU8 } = await import('three/addons/libs/fflate.module.js');
+  const hex = (c) => '#' + new THREE.Color(c ?? 0x888888).getHexString().toUpperCase();
+  const mats = bodies.map((b, i) => `<base name="${esc(b.name || 'Corps ' + (i + 1))}" displaycolor="${hex(b.color)}"/>`).join('');
+  const objs = [], items = [];
+  bodies.forEach((b, i) => {
+    const g = mergeVertices(b.geom.clone().deleteAttribute('normal').deleteAttribute('uv'), 1e-5);
+    const p = g.getAttribute('position'), idx = g.index.array;
+    const vs = [], ts = [];
+    for (let k = 0; k < p.count; k++) vs.push(`<vertex x="${f(p.getX(k))}" y="${f(p.getY(k))}" z="${f(p.getZ(k))}"/>`);
+    for (let k = 0; k < idx.length; k += 3) {
+      if (idx[k] === idx[k + 1] || idx[k + 1] === idx[k + 2] || idx[k] === idx[k + 2]) continue; // triangles dégénérés interdits en 3MF
+      ts.push(`<triangle v1="${idx[k]}" v2="${idx[k + 1]}" v3="${idx[k + 2]}"/>`);
+    }
+    const id = i + 2;
+    objs.push(`<object id="${id}" type="model" name="${esc(b.name || 'Corps ' + (i + 1))}" pid="1" pindex="${i}"><mesh><vertices>${vs.join('')}</vertices><triangles>${ts.join('')}</triangles></mesh></object>`);
+    items.push(`<item objectid="${id}"/>`);
+  });
+  const model = `<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="fr-FR" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><metadata name="Application">FormaCAD</metadata><resources><basematerials id="1">${mats}</basematerials>${objs.join('')}</resources><build>${items.join('')}</build></model>`;
+  return zipSync({
+    '[Content_Types].xml': strToU8('<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>'),
+    '_rels/.rels': strToU8('<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>'),
+    '3D/3dmodel.model': strToU8(model),
+  });
+}
+
+/**
+ * Topologie d'un corps pour le STEP : soudure des sommets, réparation des jonctions en T (résultats de booléens),
+ * regroupement des triangles coplanaires en faces planes et séparation en coques fermées (composantes connexes).
+ * Renvoie { P(i) → Vector3, shells: [[{ loops: [[i…]], n }…]…] }
+ */
+function stepTopology(geom) {
+  const g = mergeVertices(geom.clone().deleteAttribute('normal').deleteAttribute('uv'), 1e-4);
+  const p = g.getAttribute('position'), idx = g.index ? g.index.array : [...Array(p.count).keys()];
+  const P = (i) => new THREE.Vector3().fromBufferAttribute(p, i);
+  const ek = (a, c) => (a < c ? a + '_' + c : c + '_' + a);
+  const tris = [];
+  for (let t = 0; t < idx.length; t += 3) {
+    const [i0, i1, i2] = [idx[t], idx[t + 1], idx[t + 2]];
+    if (i0 === i1 || i1 === i2 || i0 === i2) continue;
+    const A = P(i0), n = P(i1).sub(A).cross(P(i2).sub(A));
+    if (n.lengthSq() < 1e-14) continue;
+    n.normalize();
+    tris.push({ v: [i0, i1, i2], n, d: n.dot(A) });
+  }
+  // jonctions en T : un sommet posé au milieu d'une arête libre d'un triangle voisin → on l'insère dans le contour du triangle
+  const use = new Map();
+  for (const t of tris) for (let k = 0; k < 3; k++) { const key = ek(t.v[k], t.v[(k + 1) % 3]); use.set(key, (use.get(key) || 0) + 1); }
+  const open = [...use.entries()].filter(([, c]) => c === 1).map(([k]) => k.split('_').map(Number));
+  const ins = new Map(); // "a_b" orienté a<b → sommets intérieurs triés depuis a
+  if (open.length) {
+    const vs = new Set(); for (const [a, c] of open) { vs.add(a); vs.add(c); }
+    g.computeBoundingBox();
+    const diag = g.boundingBox.getSize(new THREE.Vector3()).length() || 1;
+    const tol = Math.max(1e-4, diag * 1e-7);
+    const cell = Math.max(tol * 10, diag / 200);
+    const grid = new Map();
+    const ck = (x, y, z) => x + ',' + y + ',' + z;
+    for (const i of vs) { const q = P(i).divideScalar(cell).floor(); const k = ck(q.x, q.y, q.z); (grid.get(k) || grid.set(k, []).get(k)).push(i); }
+    const seg = new THREE.Line3(), cp = new THREE.Vector3();
+    for (const [a, c] of open) {
+      const A = P(a), C = P(c);
+      const lo = A.clone().min(C).subScalar(tol).divideScalar(cell).floor(), hi = A.clone().max(C).addScalar(tol).divideScalar(cell).floor();
+      if ((hi.x - lo.x + 1) * (hi.y - lo.y + 1) * (hi.z - lo.z + 1) > 20000) continue;
+      seg.set(A, C);
+      const L2 = A.distanceToSquared(C);
+      const found = [];
+      for (let x = lo.x; x <= hi.x; x++) for (let y = lo.y; y <= hi.y; y++) for (let z = lo.z; z <= hi.z; z++) {
+        for (const i of grid.get(ck(x, y, z)) || []) {
+          if (i === a || i === c) continue;
+          const V = P(i);
+          const tt = V.clone().sub(A).dot(C.clone().sub(A)) / L2;
+          if (tt <= 1e-6 || tt >= 1 - 1e-6) continue;
+          seg.closestPointToPoint(V, true, cp);
+          if (cp.distanceTo(V) < tol) found.push([tt, i]);
+        }
+      }
+      if (found.length) { found.sort((x, y) => x[0] - y[0]); ins.set(a + '_' + c, found.map((x) => x[1])); }
+    }
+  }
+  // contour de chaque triangle (avec les sommets insérés)
+  for (const t of tris) {
+    const poly = [];
+    for (let k = 0; k < 3; k++) {
+      const a = t.v[k], c = t.v[(k + 1) % 3];
+      poly.push(a);
+      const l = a < c ? ins.get(a + '_' + c) : ins.get(c + '_' + a);
+      if (l) poly.push(...(a < c ? l : [...l].reverse()));
+    }
+    t.poly = poly;
+  }
+  // union-find : coques (toute arête partagée) et faces planes (arête partagée + coplanaire)
+  const mk = (n) => { const par = [...Array(n).keys()]; const find = (i) => { while (par[i] !== i) { par[i] = par[par[i]]; i = par[i]; } return i; }; return { find, join: (i, j) => { par[find(i)] = find(j); } }; };
+  const shellUF = mk(tris.length), faceUF = mk(tris.length);
+  const owner = new Map();
+  tris.forEach((t, ti) => {
+    const m = t.poly.length;
+    for (let k = 0; k < m; k++) {
+      const key = ek(t.poly[k], t.poly[(k + 1) % m]);
+      const o = owner.get(key);
+      if (o === undefined) { owner.set(key, ti); continue; }
+      shellUF.join(ti, o);
+      const u = tris[o];
+      if (u.n.dot(t.n) > 0.999999 && Math.abs(u.d - t.d) < 1e-4) faceUF.join(ti, o);
+    }
+  });
+  const groups = new Map();
+  tris.forEach((t, ti) => { const r = faceUF.find(ti); (groups.get(r) || groups.set(r, []).get(r)).push(t); });
+  const shells = new Map();
+  for (const grp of groups.values()) {
+    const sh = shellUF.find(tris.indexOf(grp[0]));
+    const faces = shells.get(sh) || shells.set(sh, []).get(sh);
+    const single = () => grp.forEach((t) => faces.push({ loops: [t.poly], n: t.n }));
+    if (grp.length === 1) { single(); continue; }
+    // contour du groupe : arêtes orientées présentes une seule fois
+    const cnt = new Map();
+    for (const t of grp) for (let k = 0; k < t.poly.length; k++) { const key = ek(t.poly[k], t.poly[(k + 1) % t.poly.length]); cnt.set(key, (cnt.get(key) || 0) + 1); }
+    const next = new Map();
+    let fail = false;
+    for (const t of grp) for (let k = 0; k < t.poly.length; k++) {
+      const a = t.poly[k], c = t.poly[(k + 1) % t.poly.length];
+      if (cnt.get(ek(a, c)) === 1) { if (next.has(a)) fail = true; next.set(a, c); }
+    }
+    const loops = [], seen = new Set();
+    for (const s0 of next.keys()) {
+      if (fail || seen.has(s0)) continue;
+      const loop = [s0]; seen.add(s0);
+      let cur = next.get(s0), guard = 0;
+      while (cur !== s0) { if (cur === undefined || seen.has(cur) || ++guard > 1e6) { fail = true; break; } loop.push(cur); seen.add(cur); cur = next.get(cur); }
+      if (!fail) loops.push(loop);
+    }
+    const n = grp[0].n;
+    const area = (lp) => { let s2 = 0; for (let i = 0; i < lp.length; i++) s2 += P(lp[i]).cross(P(lp[(i + 1) % lp.length])).dot(n); return s2 / 2; };
+    // faces percées (plusieurs contours) : triangles, plus robuste à la relecture
+    if (fail || loops.length !== 1 || loops[0].length < 3 || area(loops[0]) <= 0) { single(); continue; }
+    faces.push({ loops, n });
+  }
+  return { P, shells: [...shells.values()] };
+}
+
+/**
+ * STEP AP214 en B-rep à facettes (lisible par SolidWorks, FreeCAD, Fusion, TopSolid, CATIA…).
+ * Un corps = une pièce nommée et colorée ; plusieurs corps = un assemblage (une pièce par corps).
+ */
 export function toSTEP(bodies, filename = 'formacad.step') {
   let id = 0;
   const L = [];
@@ -531,96 +792,61 @@ export function toSTEP(bodies, filename = 'formacad.step') {
   const origin = E("CARTESIAN_POINT('',(0.,0.,0.))");
   const dz = E("DIRECTION('',(0.,0.,1.))"), dx = E("DIRECTION('',(1.,0.,0.))");
   const ax = E(`AXIS2_PLACEMENT_3D('',#${origin},#${dz},#${dx})`);
-  const items = [];
   const nf = (v) => { const s = (Math.abs(v) < 1e-12 ? 0 : v).toPrecision(10); return s.includes('.') || s.includes('e') ? s.replace('e', 'E') : s + '.'; };
   const dirCache = new Map();
   const dirE = (v) => { const k = `${nf(v.x)},${nf(v.y)},${nf(v.z)}`; let d = dirCache.get(k); if (!d) { d = E(`DIRECTION('',(${k}))`); dirCache.set(k, d); } return d; };
-  for (const b of bodies) {
-    const g = mergeVertices(b.geom.clone().deleteAttribute('normal'), 1e-5);
-    const p = g.getAttribute('position'), idx = g.index.array;
-    const P = (i) => new THREE.Vector3().fromBufferAttribute(p, i);
-    // triangles valides + normale
-    const tris = [];
-    for (let t = 0; t < idx.length; t += 3) {
-      const [i0, i1, i2] = [idx[t], idx[t + 1], idx[t + 2]];
-      if (i0 === i1 || i1 === i2 || i0 === i2) continue;
-      const A = P(i0), n = P(i1).sub(A).cross(P(i2).sub(A));
-      if (n.lengthSq() < 1e-14) continue;
-      n.normalize();
-      tris.push({ v: [i0, i1, i2], n, d: n.dot(A) });
-    }
-    // regroupe les triangles coplanaires voisins (union-find sur les arêtes partagées)
-    const parent = tris.map((_, i) => i);
-    const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
-    const edgeOwner = new Map();
-    tris.forEach((t, ti) => {
-      for (let k = 0; k < 3; k++) {
-        const a = t.v[k], c = t.v[(k + 1) % 3];
-        const key = a < c ? a + '_' + c : c + '_' + a;
-        const o = edgeOwner.get(key);
-        if (o === undefined) edgeOwner.set(key, ti);
-        else if (o >= 0) {
-          const u = tris[o];
-          if (u.n.dot(t.n) > 0.999999 && Math.abs(u.d - t.d) < 1e-4) parent[find(ti)] = find(o);
-          edgeOwner.set(key, -1);
-        }
-      }
-    });
-    const groups = new Map();
-    tris.forEach((t, ti) => { const r = find(ti); (groups.get(r) || groups.set(r, []).get(r)).push(t); });
+  const product = (name) => {
+    const prod = E(`PRODUCT('${stepStr(name)}','${stepStr(name)}','',(#${prodCtx}))`);
+    E(`PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#${prod}))`);
+    const pdf = E(`PRODUCT_DEFINITION_FORMATION('','',#${prod})`);
+    const pd = E(`PRODUCT_DEFINITION('design','',#${pdf},#${pdCtx})`);
+    return { pd, pds: E(`PRODUCT_DEFINITION_SHAPE('','',#${pd})`) };
+  };
+  const styled = [];
+  const parts = bodies.map((b) => {
+    const { P, shells } = stepTopology(b.geom);
     const pid = new Map();
-    const pt = (i) => { let e = pid.get(i); if (!e) { e = E(`CARTESIAN_POINT('',(${nf(p.getX(i))},${nf(p.getY(i))},${nf(p.getZ(i))}))`); pid.set(i, e); } return e; };
-    const faces = [];
-    const triFace = (t) => {
-      const pl = E(`PLANE('',#${E(`AXIS2_PLACEMENT_3D('',#${pt(t.v[0])},#${dirE(t.n)},$)`)})`);
-      const loop = E(`POLY_LOOP('',(${t.v.map((i) => '#' + pt(i)).join(',')}))`);
-      faces.push(E(`FACE_SURFACE('',(#${E(`FACE_OUTER_BOUND('',#${loop},.T.)`)}),#${pl},.T.)`));
-    };
-    for (const grp of groups.values()) {
-      if (grp.length === 1) { triFace(grp[0]); continue; }
-      // contour : arêtes orientées qui n'apparaissent qu'une fois dans le groupe
-      const cnt = new Map();
-      for (const t of grp) for (let k = 0; k < 3; k++) { const a = t.v[k], c = t.v[(k + 1) % 3]; const key = a < c ? a + '_' + c : c + '_' + a; cnt.set(key, (cnt.get(key) || 0) + 1); }
-      const next = new Map();
-      let multi = false;
-      for (const t of grp) for (let k = 0; k < 3; k++) {
-        const a = t.v[k], c = t.v[(k + 1) % 3]; const key = a < c ? a + '_' + c : c + '_' + a;
-        if (cnt.get(key) === 1) { if (next.has(a)) multi = true; next.set(a, c); }
-      }
-      const loops = [];
-      const seen = new Set();
-      let fail = multi;
-      for (const s0 of next.keys()) {
-        if (fail || seen.has(s0)) continue;
-        const loop = [s0]; seen.add(s0);
-        let cur = next.get(s0), guard = 0;
-        while (cur !== s0) { if (cur === undefined || seen.has(cur) || ++guard > 1e6) { fail = true; break; } loop.push(cur); seen.add(cur); cur = next.get(cur); }
-        // retire les points alignés (jonctions en T)
-        if (!fail) loops.push(loop);
-      }
-      if (fail || !loops.length) { grp.forEach(triFace); continue; }
-      const n = grp[0].n;
-      const area = (lp) => { let s2 = 0; for (let i = 0; i < lp.length; i++) { const a = P(lp[i]), c = P(lp[(i + 1) % lp.length]); s2 += a.clone().cross(c).dot(n); } return s2 / 2; };
-      const areas = loops.map(area);
-      const oi = areas.indexOf(Math.max(...areas));
-      if (areas[oi] <= 0 || loops.some((lp) => lp.length < 3) || loops.length > 1) { grp.forEach(triFace); continue; } // faces percées : triangles (plus robuste à la relecture)
-      const pl = E(`PLANE('',#${E(`AXIS2_PLACEMENT_3D('',#${pt(loops[oi][0])},#${dirE(n)},$)`)})`);
-      const bounds = loops.map((lp, i) => E(`${i === oi ? 'FACE_OUTER_BOUND' : 'FACE_BOUND'}('',#${E(`POLY_LOOP('',(${lp.map((v) => '#' + pt(v)).join(',')}))`)},.T.)`));
-      faces.push(E(`FACE_SURFACE('',(${bounds.map((x) => '#' + x).join(',')}),#${pl},.T.)`));
+    const pt = (i) => { let e = pid.get(i); if (!e) { const v = P(i); e = E(`CARTESIAN_POINT('',(${nf(v.x)},${nf(v.y)},${nf(v.z)}))`); pid.set(i, e); } return e; };
+    const breps = shells.map((faces) => {
+      const fs = faces.map(({ loops, n }) => {
+        const pl = E(`PLANE('',#${E(`AXIS2_PLACEMENT_3D('',#${pt(loops[0][0])},#${dirE(n)},$)`)})`);
+        const bounds = loops.map((lp, i) => E(`${i === 0 ? 'FACE_OUTER_BOUND' : 'FACE_BOUND'}('',#${E(`POLY_LOOP('',(${lp.map((v) => '#' + pt(v)).join(',')}))`)},.T.)`));
+        return E(`FACE_SURFACE('',(${bounds.map((x) => '#' + x).join(',')}),#${pl},.T.)`);
+      });
+      return E(`FACETED_BREP('${stepStr(b.name)}',#${E(`CLOSED_SHELL('',(${fs.map((x) => '#' + x).join(',')}))`)})`);
+    });
+    const rep = E(`FACETED_BREP_SHAPE_REPRESENTATION('${stepStr(b.name)}',(#${ax}${breps.map((x) => ',#' + x).join('')}),#${ctxGeom})`);
+    if (b.color != null) {
+      const c = new THREE.Color(b.color);
+      const col = E(`COLOUR_RGB('',${nf(c.r)},${nf(c.g)},${nf(c.b)})`);
+      const sty = E(`PRESENTATION_STYLE_ASSIGNMENT((#${E(`SURFACE_STYLE_USAGE(.BOTH.,#${E(`SURFACE_SIDE_STYLE('',(#${E(`SURFACE_STYLE_FILL_AREA(#${E(`FILL_AREA_STYLE('',(#${E(`FILL_AREA_STYLE_COLOUR('',#${col})`)}))`)})`)}))`)})`)}))`);
+      for (const br of breps) styled.push(E(`STYLED_ITEM('color',(#${sty}),#${br})`));
     }
-    const shell = E(`CLOSED_SHELL('',(${faces.map((x) => '#' + x).join(',')}))`);
-    items.push({ brep: E(`FACETED_BREP('${stepStr(b.name)}',#${shell})`), name: b.name });
+    return { rep, name: b.name };
+  });
+  if (styled.length) E(`MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(${styled.map((x) => '#' + x).join(',')}),#${ctxGeom})`);
+  if (parts.length === 1) {
+    const { pds } = product(parts[0].name);
+    E(`SHAPE_DEFINITION_REPRESENTATION(#${pds},#${parts[0].rep})`);
+  } else {
+    // assemblage : une pièce par corps, placées à l'identité (les corps sont déjà en coordonnées monde)
+    const root = product(String(filename).replace(/\.ste?p$/i, ''));
+    const rootRep = E(`SHAPE_REPRESENTATION('',(#${ax}),#${ctxGeom})`);
+    E(`SHAPE_DEFINITION_REPRESENTATION(#${root.pds},#${rootRep})`);
+    parts.forEach((pt, i) => {
+      const { pd, pds } = product(pt.name);
+      E(`SHAPE_DEFINITION_REPRESENTATION(#${pds},#${pt.rep})`);
+      const nauo = E(`NEXT_ASSEMBLY_USAGE_OCCURRENCE('${i + 1}','${stepStr(pt.name)}','',#${root.pd},#${pd},$)`);
+      const nauoShape = E(`PRODUCT_DEFINITION_SHAPE('','',#${nauo})`);
+      const idt = E(`ITEM_DEFINED_TRANSFORMATION('','',#${ax},#${ax})`);
+      const rr = E(`(REPRESENTATION_RELATIONSHIP('','',#${pt.rep},#${rootRep})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#${idt})SHAPE_REPRESENTATION_RELATIONSHIP())`);
+      E(`CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#${rr},#${nauoShape})`);
+    });
   }
-  const rep = E(`FACETED_BREP_SHAPE_REPRESENTATION('',(#${ax}${items.map((i) => ',#' + i.brep).join('')}),#${ctxGeom})`);
-  const prod = E(`PRODUCT('FormaCAD','${stepStr(filename)}','',(#${prodCtx}))`);
-  const pdf = E(`PRODUCT_DEFINITION_FORMATION('','',#${prod})`);
-  const pd = E(`PRODUCT_DEFINITION('design','',#${pdf},#${pdCtx})`);
-  const pds = E(`PRODUCT_DEFINITION_SHAPE('','',#${pd})`);
-  E(`SHAPE_DEFINITION_REPRESENTATION(#${pds},#${rep})`);
-  E(`PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#${prod}))`);
   return ['ISO-10303-21;', 'HEADER;', "FILE_DESCRIPTION(('FormaCAD export'),'2;1');",
     `FILE_NAME('${stepStr(filename)}','${now}',('FormaCAD'),(''),'FormaCAD','FormaCAD','');`,
     "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));", 'ENDSEC;', 'DATA;', ...L, 'ENDSEC;', 'END-ISO-10303-21;'].join('\n') + '\n';
 }
 
-const stepStr = (s) => String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^\x20-\x7e]/g, '_').replace(/'/g, "''");
+// chaîne STEP (ISO 10303-21) : caractères non ASCII encodés en \X2\hhhh\X0\ (accents conservés)
+const stepStr = (s) => String(s).replace(/\\/g, '\\\\').replace(/'/g, "''").replace(/[^\x20-\x7e]+/g, (m) => '\\X2\\' + [...m].map((c) => { const u = c.codePointAt(0); return u > 0xffff ? '003F' : u.toString(16).toUpperCase().padStart(4, '0'); }).join('') + '\\X0\\');

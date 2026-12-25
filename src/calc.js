@@ -74,18 +74,31 @@ export function fit(D, hole, shaft) {
 
 /** Développé d'un pli unique : cotes extérieures a et b */
 export function bend({ a, b, A, e, Ri, K }) {
-  const t = (Math.min(Math.abs(A), 179) * Math.PI) / 360;
-  const sb = (Ri + e) * Math.tan(t);
+  // retrait extérieur DIN 6935 : intersection des faces extérieures jusqu'à 90° de pli, tangente extérieure au-delà
+  const t = Math.min(Math.abs(A), 180);
+  const sb = t <= 90 ? (Ri + e) * Math.tan((t * Math.PI) / 360) : Ri + e;
   const ba = (Math.abs(A) * Math.PI / 180) * (Ri + K * e);
   return { sb, ba, bd: 2 * sb - ba, L: a + b - 2 * sb + ba };
 }
 
-// Taraudage métrique ISO gros pas : [pas, Ø taraudage, Ø passage moyen ISO 273, Ø lamage CHC, prof. lamage, couple indicatif 8.8 (N·m)]
+// Taraudage métrique ISO gros pas (ISO 261) : [pas, Ø taraudage, Ø passage moyen ISO 273, Ø lamage CHC, prof. lamage, couple indicatif 8.8 (N·m)]
 export const THREADS = {
   M3: [0.5, 2.5, 3.4, 6.5, 3.4, 1.3], M4: [0.7, 3.3, 4.5, 8, 4.4, 3], M5: [0.8, 4.2, 5.5, 10, 5.4, 6], M6: [1, 5, 6.6, 11, 6.4, 10],
   M8: [1.25, 6.8, 9, 15, 8.6, 25], M10: [1.5, 8.5, 11, 18, 10.8, 49], M12: [1.75, 10.2, 13.5, 20, 13, 85], M14: [2, 12, 15.5, 24, 15, 135],
   M16: [2, 14, 17.5, 26, 17.5, 210], M20: [2.5, 17.5, 22, 33, 21.5, 410], M24: [3, 21, 26, 40, 25.5, 710],
 };
+/** Pas fins usuels ISO 261 (le premier est le plus courant) */
+export const FINE_PITCH = { M3: [0.35], M4: [0.5], M5: [0.5], M6: [0.75], M8: [1], M10: [1.25, 1], M12: [1.5, 1.25], M14: [1.5], M16: [1.5], M20: [1.5, 2], M24: [2] };
+/** Filetage métrique ISO (profil ISO 68-1 / ISO 724) : d nominal, P pas */
+export function threadInfo(d, P) {
+  return {
+    drill: d - P, // Ø de perçage avant taraudage (≈ D1 + jeu, règle d − P)
+    As: (Math.PI / 4) * (d - 0.9382 * P) ** 2, // section résistante (ISO 898-1)
+    d2: d - 0.649519 * P, // Ø sur flancs
+    d3: d - 1.226869 * P, // Ø à fond de filet de la vis
+    D1: d - 1.082532 * P, // Ø intérieur de l'écrou
+  };
+}
 
 // ------------------------------------------------------------------ USINAGE : conditions de coupe indicatives (m/min)
 export const CUT_MATERIALS = {
@@ -168,7 +181,24 @@ export const beltLength = (D, d, C) => 2 * C + Math.PI * (D + d) / 2 + (D - d) *
 export function chainLinks(p, z1, z2, C) {
   const X = 2 * C / p + (z1 + z2) / 2 + p * (z2 - z1) ** 2 / (4 * Math.PI ** 2 * C);
   let n = Math.ceil(X); if (n % 2) n++;
-  return { X, n };
+  return { X, n, C: chainCenter(p, z1, z2, n) };
+}
+/** Entraxe réel pour un nombre entier de maillons n */
+export function chainCenter(p, z1, z2, n) {
+  const A = n - (z1 + z2) / 2, B = (z2 - z1) / (2 * Math.PI);
+  return (p / 4) * (A + Math.sqrt(Math.max(0, A * A - 8 * B * B)));
+}
+/** Angle d'enroulement sur la petite poulie (degrés) */
+export const beltWrap = (D, d, C) => 180 - (2 * Math.asin(Math.min(1, Math.abs(D - d) / (2 * C))) * 180) / Math.PI;
+/** Ressort : facteur de correction de contrainte de Bergsträsser (EN 13906-1), w = Dm/d */
+export const springK = (w) => (w + 0.5) / (w - 0.75);
+/** Perte de charge dans un tube lisse : Q (L/min), di (mm), L (m), nu (mm²/s), rho (kg/m³) → v (m/s), Re, lambda, dp (bar) */
+export function pipeLoss(Q, di, L, nu, rho) {
+  const v = (Q / 60000) / (Math.PI * (di / 1000) ** 2 / 4);
+  const Re = (v * di / 1000) / (nu * 1e-6);
+  const lam = Re < 2300 ? 64 / Math.max(Re, 1e-9) : 0.3164 * Re ** -0.25; // Hagen-Poiseuille / Blasius
+  const dp = lam * (L / (di / 1000)) * rho * v * v / 2 / 1e5;
+  return { v, Re, lam, dp };
 }
 export const SPRING_G = { 'Acier à ressort (C, 1.1200)': 81500, 'Inox (1.4310)': 70000, 'Bronze phosphoreux': 41000 };
 export const bearingLife = (C, P, N, roller) => { const L10 = (C / P) ** (roller ? 10 / 3 : 3); return { L10, hours: (L10 * 1e6) / (60 * N) }; };

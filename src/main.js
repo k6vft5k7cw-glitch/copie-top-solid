@@ -3,16 +3,20 @@ import * as THREE from 'three';
 import './style.css';
 import { Viewer } from './viewer.js';
 import { Model, MATERIALS, ROLE_LABEL, TYPE_LABEL } from './model.js';
-import { BASIC, HOLE_PRESETS, DEG } from './shapes.js';
+import { BASIC, HOLE_PRESETS, DEG, basicParams } from './shapes.js';
 import { LIBRARY, CATEGORIES, familyById, partDefaults, partLabel, ONLINE_CATALOGS } from './library.js';
-import { SketchEditor, sketchObject3D, findLoops, sketchShapes, ENTITY_FIELDS, ENTITY_NAMES } from './sketch.js';
+import { SketchEditor, sketchObject3D, findLoops, sketchShapes, sketchIssues, sketchVolumeError, ENTITY_FIELDS, ENTITY_NAMES } from './sketch.js';
 import * as EX from './exporters.js';
 import { importFile } from './importers.js';
 import { SHEET, SHEET_DEFAULTS, sheetFlat } from './sheet.js';
-import { HOLES, SHAFTS, COMMON_FITS, fit, deviation, bend, THREADS, CUT_MATERIALS, fzFor, BEAM_CASES, STEELS, sectionProps, BOLT_AS, BOLT_CLASSES, boltCheck, weldCheck, beltLength, chainLinks, SPRING_G, bearingLife } from './calc.js';
+import { HOLES, SHAFTS, COMMON_FITS, fit, deviation, bend, THREADS, CUT_MATERIALS, fzFor, BEAM_CASES, STEELS, sectionProps, BOLT_AS, BOLT_CLASSES, boltCheck, weldCheck, beltLength, chainLinks, SPRING_G, bearingLife, FINE_PITCH, threadInfo, beltWrap, springK, pipeLoss } from './calc.js';
 import * as FAB from './fab.js';
 import { icon, TYPE_ICON, FAMILY_ICON } from './icons.js';
 import { Assistant } from './assistant.js';
+
+const HOLE_KINDS = [['simple', 'Trou simple'], ['taraudage', 'Taraudage (trou taraudé)'], ['lamage', 'Lamage (vis CHC)'], ['fraisage', 'Fraisage (vis FHC)']];
+/** Filetage ISO dont le foret de taraudage est le plus proche du Ø donné */
+const tapFor = (d) => Object.keys(THREADS).reduce((a, k) => (Math.abs(THREADS[k][1] - d) < Math.abs(THREADS[a][1] - d) ? k : a), 'M6');
 
 // ------------------------------------------------------------------ utilitaires DOM
 const $ = (s, r = document) => r.querySelector(s);
@@ -27,6 +31,7 @@ const E = (tag, props = {}, ...kids) => {
     else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? '' : v);
   }
   for (const c of kids.flat()) if (c != null && c !== false) e.append(c.nodeType ? c : document.createTextNode(c));
+  if (tag === 'button' && props?.title && !props['aria-label'] && !e.textContent.trim()) e.setAttribute('aria-label', props.title);
   return e;
 };
 const fmt = (v, d = 2) => (Math.round(v * 10 ** d) / 10 ** d).toLocaleString('fr-FR', { maximumFractionDigits: d });
@@ -99,6 +104,7 @@ class App {
     this.ai = new Assistant(this);
     this.setupUI();
     this.bindEvents();
+    this.setupMobile();
     this.commit(false);
     this.refresh();
     this.viewer.setView(new THREE.Vector3(1, -1.3, 0.9));
@@ -130,18 +136,38 @@ class App {
     if (this.mode === 'sketch') {
       const o = this.model.get(this.editor.obj.id);
       if (!o) this.exitSketch(true);
-      else { this.editor.obj = o; this.editor.selected.clear(); this.editor.pts = []; }
+      else { this.editor.obj = o; this.editor.selected.clear(); this.editor.pts = []; this.editor.chainStart = null; this.editor.typed = ''; }
     }
     this.selection = this.selection.filter((id) => this.model.get(id));
     this.refresh();
     this.autosave();
   }
   autosave() {
+    // Les corps importés volumineux ne tiennent pas dans le stockage du navigateur : on garde alors
+    // au moins le reste du projet (sans ces corps) plutôt qu'une ancienne version.
+    const meta = { name: this.docName };
     try {
-      const s = this.model.toFile();
-      if (s.length < 4.5e6) localStorage.setItem('formacad.autosave', s);
-    } catch { /* stockage plein ou indisponible */ }
+      let txt = this.model.toFile(meta, { blobBudget: 4e6 });
+      let partial = this.model.lastOmitted > 0;
+      try { localStorage.setItem('formacad.autosave', txt); } catch {
+        // stockage plein : réessayer sans aucun corps importé
+        txt = this.model.toFile(meta, { blobBudget: 0 });
+        partial = partial || this.model.lastOmitted > 0;
+        localStorage.setItem('formacad.autosave', txt);
+      }
+      this.autosaveOk = !partial;
+    } catch {
+      this.autosaveOk = false;
+      try { localStorage.removeItem('formacad.autosave'); } catch { /* stockage indisponible */ }
+    }
+    if (!this.autosaveOk && !this.autosaveWarned && this.model.objects.length) {
+      this.autosaveWarned = true;
+      this.toast('Projet trop volumineux pour la sauvegarde automatique complète (corps importés) : pensez à l\'enregistrer (Ctrl+S)');
+    }
   }
+  /** Vrai si le projet a changé depuis le dernier enregistrement / ouverture */
+  isDirty() { return this.model.objects.length > 0 && this.model.snapshot() !== this.savedSnap; }
+  markSaved() { this.savedSnap = this.model.snapshot(); }
 
   // ================================================================ interface
   setupUI() {
@@ -182,7 +208,94 @@ class App {
     this.renderRibbon();
   }
 
-  showPane(p) {
+  // ---------------------------------------------------------------- téléphone : panneaux coulissants
+  isMobile() { return window.matchMedia('(max-width: 760px)').matches; }
+
+  setSheet(name) {
+    const b = document.body;
+    const cur = ['tree', 'lib', 'props'].find((n) => b.classList.contains('sheet-' + n));
+    b.classList.remove('sheet-tree', 'sheet-lib', 'sheet-props');
+    const next = name === cur || name === 'none' ? null : name;
+    if (next) b.classList.add('sheet-' + next);
+    if (next === 'tree' || next === 'lib') this.showPane(next, true);
+    document.querySelectorAll('#mobnav button').forEach((x) => x.classList.toggle('on', x.dataset.sheet === (next || 'none')));
+    setTimeout(() => this.viewer.resize(), 50);
+  }
+
+  setupMobile() {
+    document.querySelectorAll('#mobnav button[data-sheet]').forEach((btn) => btn.addEventListener('click', () => { if (this.ai.panel) this.ai.toggle(); this.setSheet(btn.dataset.sheet); }));
+    $('#mobnav [data-cmd=search]')?.addEventListener('click', () => { this.setSheet('none'); this.openPalette(); });
+    $('#mobnav [data-cmd=ai]')?.addEventListener('click', () => { this.setSheet('none'); this.ai.toggle(); });
+    for (const id of ['#left', '#right']) {
+      $(id).prepend(E('button', { class: 'sheet-handle', onclick: () => this.setSheet('none') }, '▾ Fermer'));
+    }
+    // champ de saisie des cotes en esquisse (pas de clavier physique)
+    const inp = E('input', { type: 'text', inputmode: 'decimal', placeholder: 'Cote : 50, 80;40, x;y…' });
+    const ok = () => { const v = inp.value.trim(); if (!v || this.mode !== 'sketch') return; this.editor.applyTyped(v); this.editor.drawPreview(); inp.value = ''; };
+    inp.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') { e.preventDefault(); ok(); } });
+    $('#viewport').append(E('div', { id: 'skinput' }, inp, E('button', { class: 'btn primary', onclick: ok }, 'OK')));
+    // appui long = clic droit (menu contextuel)
+    const cv = this.viewer.renderer.domElement;
+    let t = null, start = null;
+    cv.addEventListener('pointerdown', (e) => {
+      if (e.pointerType !== 'touch') return;
+      this.longPressed = false; // un appui long sans « clic » final ne doit pas avaler le toucher suivant
+      if (this.mode !== 'normal' || this.multiTouch) return;
+      start = { x: e.clientX, y: e.clientY };
+      clearTimeout(t);
+      t = setTimeout(() => {
+        this.longPressed = true;
+        // le navigateur peut envoyer un « clic » au lever du doigt : il ne doit pas activer l'entrée du menu située sous le doigt
+        let until = Infinity;
+        const block = (k) => { if (performance.now() < until && k.target.closest?.('.ctxmenu')) { k.stopPropagation(); k.preventDefault(); } };
+        window.addEventListener('click', block, true);
+        const lift = () => { if (until !== Infinity) return; until = performance.now() + 500; setTimeout(() => window.removeEventListener('click', block, true), 700); };
+        for (const ev of ['pointerup', 'pointercancel']) window.addEventListener(ev, lift, { once: true, capture: true });
+        setTimeout(lift, 8000);
+        this.contextMenu({ clientX: start.x, clientY: start.y });
+      }, 550);
+    });
+    const cancel = (e) => { if (start && e && e.type === 'pointermove' && Math.hypot(e.clientX - start.x, e.clientY - start.y) < 10) return; clearTimeout(t); };
+    cv.addEventListener('pointermove', cancel);
+    cv.addEventListener('pointerup', () => clearTimeout(t));
+    cv.addEventListener('pointercancel', () => clearTimeout(t));
+    // geste à 2 doigts (zoom, déplacement) : aucun clic ni appui long ne doit en sortir
+    const touches = new Set();
+    // si le 1er doigt a saisi le gizmo ou une poignée de cote, le 2e doigt annule ce déplacement (sinon le zoom déplace la pièce)
+    let grab = null;
+    cv.addEventListener('pointerdown', (e) => {
+      if (e.pointerType !== 'touch') return;
+      if (!touches.size) {
+        this.multiTouch = false;
+        const g = this.viewer.tc.object, o = g && this.model.get(g.userData.id);
+        grab = o ? { o, pos: o.pos.slice(), rot: o.rot.slice(), p: g.position.clone(), q: g.quaternion.clone() } : null;
+      }
+      touches.add(e.pointerId);
+      if (touches.size < 2) return;
+      this.multiTouch = true;
+      clearTimeout(t);
+      const tc = this.viewer.tc;
+      if (tc.enabled) { tc.enabled = false; this._tcOff = true; } // le gizmo ignore le geste à 2 doigts
+      if (tc.dragging && grab && tc.object) {
+        grab.o.pos = grab.pos; grab.o.rot = grab.rot;
+        tc.object.position.copy(grab.p); tc.object.quaternion.copy(grab.q);
+        tc.dragging = false; tc.axis = null;
+        this.commit(); this.refresh();
+        this.viewer.controls.enabled = true;
+        this.updateXYZFields(grab.o);
+      }
+      if (this.handleDrag) {
+        const H = this.handleDrag;
+        H.obj.params = JSON.parse(H.before);
+        this.handleUp();
+        this.rebuildScene();
+      }
+    }, { capture: true });
+    for (const ev of ['pointerup', 'pointercancel']) window.addEventListener(ev, (e) => { touches.delete(e.pointerId); if (!touches.size && this._tcOff) { this._tcOff = false; this.viewer.tc.enabled = true; } });
+  }
+
+  showPane(p, fromSheet = false) {
+    if (!fromSheet && this.isMobile() && (p === 'lib' || p === 'tree')) { document.body.classList.remove('sheet-tree', 'sheet-props'); document.body.classList.add('sheet-' + p); }
     if (document.activeElement && document.activeElement.closest?.('.pane')) document.activeElement.blur();
     document.querySelectorAll('.paneltabs button').forEach((b) => b.classList.toggle('active', b.dataset.pane === p));
     $('#pane-tree').classList.toggle('hidden', p !== 'tree');
@@ -290,6 +403,7 @@ class App {
           { label: 'Dupliquer', ic: 'duplicate', fn: need(hasSel, 'Sélectionnez un objet', () => this.duplicate()), title: 'Ctrl+D' },
           { label: 'Répétition linéaire', ic: 'patlin', fn: need(hasSel, 'Sélectionnez un objet', () => this.patternDialog('lin')) },
           { label: 'Répétition circulaire', ic: 'patcirc', fn: need(hasSel, 'Sélectionnez un objet', () => this.patternDialog('circ')) },
+          { label: 'Symétrie', ic: 'mirror', fn: need(hasSel, 'Sélectionnez un objet', () => this.mirrorDialog()), title: 'Copie miroir par rapport à un plan' },
         ] },
         { g: 'Booléens (sélectionnez 2 objets ou plus)', b: [
           { label: 'Soustraire', ic: 'subtract', fn: () => this.booleanSel('cut'), title: 'Enlève les objets suivants du premier sélectionné' },
@@ -381,11 +495,12 @@ class App {
       if (this.handleDrag) { this.handleUp(); this.down = null; return; }
       const d = this.down;
       this.down = null;
-      if (!d) return;
-      if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 5 || d.axis) return;
+      if (!d || (e.pointerType === 'touch' && this.multiTouch)) return;
+      if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > (e.pointerType === 'touch' ? 10 : 5) || d.axis) return;
       if (d.b === 0) this.onClick(e);
       if (d.b === 2) {
         if (['place', 'measure', 'pickface', 'align', 'weld'].includes(this.mode)) this.cancelMode();
+        else if (this.mode === 'sketch') { this.editor.typed = ''; this.editor.cancel(); this.editor.drawPreview(); }
         else if (this.mode === 'normal') this.contextMenu(e);
       }
     });
@@ -407,8 +522,14 @@ class App {
 
     window.addEventListener('keydown', (e) => this.onKey(e));
     $('#fileInput').addEventListener('change', (e) => { const f = [...e.target.files]; e.target.value = ''; this.handleFiles(f); });
-    window.addEventListener('dragover', (e) => e.preventDefault());
-    window.addEventListener('drop', (e) => { e.preventDefault(); this.handleFiles([...(e.dataTransfer?.files || [])]); });
+    const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+    window.addEventListener('dragover', (e) => { e.preventDefault(); if (hasFiles(e)) document.body.classList.add('dragfile'); });
+    window.addEventListener('dragleave', (e) => { if (!e.relatedTarget) document.body.classList.remove('dragfile'); });
+    window.addEventListener('drop', (e) => { e.preventDefault(); document.body.classList.remove('dragfile'); this.handleFiles([...(e.dataTransfer?.files || [])]); });
+    window.addEventListener('beforeunload', (e) => {
+      // la sauvegarde automatique couvre le cas général ; on prévient seulement si elle n'a pas pu tout garder
+      if (this.autosaveOk === false && this.isDirty()) { e.preventDefault(); e.returnValue = ''; }
+    });
     this.viewer.onFrame = () => this.onFrame();
     $('#modal').addEventListener('pointerdown', (e) => { if (e.target.id === 'modal') this.closeModal(); });
   }
@@ -421,7 +542,10 @@ class App {
     if (ctrl && e.key.toLowerCase() === 'o') { e.preventDefault(); return this.openFile('.fcad,.json'); }
     if (ctrl && e.key.toLowerCase() === 'k') { e.preventDefault(); return this.openPalette(); }
     this.closeMenu();
-    if (typing) { if (e.key === 'Escape') e.target.blur(); return; }
+    if (typing) {
+      if (e.key === 'Escape') { if (e.target.closest?.('#modal') && !$('#modal').classList.contains('hidden')) this.closeModal(); else e.target.blur(); }
+      return;
+    }
     if (!$('#modal').classList.contains('hidden')) { if (e.key === 'Escape') this.closeModal(); return; }
     if (ctrl && e.key.toLowerCase() === 'z' && !e.shiftKey) { e.preventDefault(); return this.undo(); }
     if (ctrl && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) { e.preventDefault(); return this.redo(); }
@@ -430,7 +554,7 @@ class App {
     if (ctrl && e.key.toLowerCase() === 'a') { e.preventDefault(); this.select(this.model.roots().map((o) => o.id)); return; }
     if (ctrl) return;
     switch (e.key) {
-      case 'Escape': if (this.mode !== 'normal') this.cancelMode(); else this.select([]); break;
+      case 'Escape': if (this.mode !== 'normal') this.cancelMode(); else if (this.ai.panel) this.ai.toggle(); else this.select([]); break;
       case 'Delete': case 'Backspace': if (this.selection.length) this.deleteSel(); break;
       case 'f': case 'F': this.fitView(); break;
       case 'm': case 'M': if (this.selection.length) this.setGizmo('translate'); break;
@@ -479,7 +603,8 @@ class App {
   }
 
   onClick(e) {
-    if (this.mode === 'sketch') return this.editor.onClick(e);
+    if (this.longPressed) { this.longPressed = false; return; }
+    if (this.mode === 'sketch') { this.editor.onMove(e); return this.editor.onClick(e); }
     if (this.mode === 'place') return this.placeClick(e);
     if (this.mode === 'measure') return this.measureClick(e);
     if (this.mode === 'align') return this.alignClick(e);
@@ -558,7 +683,10 @@ class App {
     this.renderRibbon();
     this.updateWelcome();
     $('#docname').textContent = this.docName;
-    if (this.mode === 'normal') this.setHint(this.selection.length ? 'Glissez les flèches pour déplacer • Double-clic sur une esquisse pour la modifier • Suppr pour effacer' : 'Clic gauche : sélectionner • Glisser : tourner • Clic droit / molette : déplacer • Molette : zoom');
+    if (this.mode === 'normal') {
+      if (this.isMobile()) this.setHint(this.selection.length ? 'Touchez les cotes pour les modifier • ⚙️ Propriétés pour tout régler • Appui long : menu' : 'Toucher : sélectionner • 1 doigt : tourner • 2 doigts : zoomer / déplacer • Appui long : menu');
+      else this.setHint(this.selection.length ? 'Glissez les flèches pour déplacer • Double-clic sur une esquisse pour la modifier • Suppr pour effacer' : 'Clic gauche : sélectionner • Glisser : tourner • Clic droit / molette : déplacer • Molette : zoom');
+    }
     if (fk) { const n = document.querySelector(`[data-k="${fk}"]`); if (n) { n.focus(); n.select?.(); } }
   }
 
@@ -737,17 +865,29 @@ class App {
   renderLibList(q) {
     const list = $('#liblist');
     list.innerHTML = '';
-    const norm = (s) => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
-    const terms = norm(q).split(/\s+/).filter(Boolean);
+    // minuscules, sans accents, « × » unifié ; espaces et tirets ignorés (« IPE200 » = « IPE 200 »)
+    const norm = (s) => String(s).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/×/g, 'x');
+    const flat = (s) => norm(s).replace(/[\s\-_]+/g, '');
+    // « M10x30 » → « m10 », « 6205-2RS » → « 6205 »
+    const terms = norm(q).replace(/\b(m\d+(?:[.,]\d+)?)x\d+\b/g, '$1').replace(/-?\b2rs\b|-?\b2z\b/g, '').split(/\s+/).map(flat).filter(Boolean);
+    // un terme finissant par un chiffre (« m10 », « 200 ») doit correspondre à un nombre entier de la taille : « m10 » ne trouve pas « M100 »
+    const hit = (fs, t) => {
+      if (!/\d$/.test(t)) return fs.includes(t);
+      for (let k = fs.indexOf(t); k >= 0; k = fs.indexOf(t, k + 1)) if (!/[\d.]/.test(fs[k - 1] || '') && !/[\d.]/.test(fs[k + t.length] || '')) return true;
+      return false;
+    };
     for (const cat of CATEGORIES) {
       const fams = LIBRARY.filter((f) => f.cat === cat);
       const blocks = [];
       for (const f of fams) {
-        const text = norm(`${f.name} ${f.std} ${f.cat}`);
+        let lbl = '';
+        try { lbl = f.label(f.defSize, partDefaults(f, f.defSize)); } catch { /* rien */ }
+        const text = norm(`${f.name} ${f.std} ${f.cat} ${lbl.replace(/\s\S*\d\S*/g, '')} ${f.kw || ''}`).replace(/[\s_]+/g, '');
         let sizes = Object.keys(f.sizes);
         if (terms.length) {
-          const famMatch = terms.every((t) => text.includes(t));
-          const sizeMatch = sizes.filter((s) => terms.some((t) => norm(s).includes(t)) && terms.every((t) => text.includes(t) || norm(s).includes(t)));
+          const inText = (t) => hit(text, t) || hit(text.replace(/-/g, ''), t);
+          const famMatch = terms.every(inText);
+          const sizeMatch = sizes.filter((s) => terms.some((t) => hit(flat(s), t)) && terms.every((t) => inText(t) || hit(flat(s), t)));
           if (!famMatch && !sizeMatch.length) continue;
           if (!famMatch) sizes = sizeMatch;
         }
@@ -796,8 +936,14 @@ class App {
     if (BASIC[o.type]) {
       for (const d of BASIC[o.type].params) {
         if (d.options) ps.append(this.selField(d.label, o.params[d.k] ?? d.def, d.options, (v) => set(() => { o.params[d.k] = v; }), 'p.' + d.k));
-        else ps.append(this.numField(d.label, o.params[d.k] ?? d.def, (v) => set(() => { o.params[d.k] = Math.max(d.min ?? -Infinity, v); }), d.unit, 'p.' + d.k));
+        else ps.append(this.numField(d.label, o.params[d.k] ?? d.def, (v) => {
+          const bad = this.basicParamError(o, d, v);
+          if (bad) { this.toast(bad, true); return this.renderProps(); }
+          set(() => { o.params[d.k] = v; });
+        }, d.unit, 'p.' + d.k));
       }
+      const warn = BASIC[o.type].warn?.(basicParams(o.type, o.params));
+      if (warn) ps.append(E('div', { class: 'errbox' }, warn));
     } else if (o.type === 'part') {
       const fam = familyById(o.params.family);
       ps.append(E('div', { class: 'note', style: 'margin-bottom:8px' }, fam.name));
@@ -807,7 +953,7 @@ class App {
         else ps.append(this.numField(x.label, o.params[x.k], (v) => set(() => { o.params[x.k] = Math.max(x.min ?? 0.01, x.step === 1 ? Math.round(v) : v); o.name = ''; }), x.unit, 'p.' + x.k, x.options));
       }
       const s = fam.sizes[o.params.size];
-      ps.append(E('div', { class: 'info', style: 'margin-top:6px' }, ...fam.cols.flatMap((c, i) => [E('span', {}, c), E('b', {}, fmt(s[i]) + (c === 'm' || c === 'z' ? '' : ' mm'))])));
+      ps.append(E('div', { class: 'info', style: 'margin-top:6px' }, ...fam.cols.flatMap((c, i) => [E('span', {}, c), E('b', {}, fmt(s[i]) + (/^(nb|z$)/.test(c) ? '' : ' mm'))])));
     } else if (o.type === 'sheet') {
       const def = SHEET[o.params.kind];
       if (def.help) ps.append(E('div', { class: 'note', style: 'margin-bottom:8px' }, def.help));
@@ -818,6 +964,13 @@ class App {
           ps.append(E('div', { class: 'field' }, E('label', {}, d.label), t, E('span', { class: 'unit' })));
         } else ps.append(this.numField(d.label, o.params[d.k], (v) => set(() => { o.params[d.k] = Math.max(d.min ?? 0.01, d.step === 1 ? Math.round(v) : v); }), d.unit, 'p.' + d.k));
       }
+      try { // résumé du développé : longueur, surface, masse du flan
+        const f = sheetFlat(o.params), ar = sketchShapesArea(f.entities), [k0, v0] = f.info[0];
+        const kg = (ar * o.params.e / 1e6) * (MATERIALS[o.material]?.density || 7.85);
+        ps.append(E('div', { class: 'info', style: 'margin-top:6px' },
+          E('span', {}, k0), E('b', {}, typeof v0 === 'number' ? fmt(v0, 1) + (/segments|°/.test(k0) ? '' : ' mm') : String(v0)),
+          E('span', {}, 'Flan : surface / masse'), E('b', {}, `${fmt(ar / 1e6, 3)} m² – ${fmt(kg, 2)} kg`)));
+      } catch (e) { if (e.message !== (this.model.errors.get(o.id) || this.model.errors.get('b' + o.id))) ps.append(E('div', { class: 'errbox', style: 'margin-top:6px' }, e.message)); }
       ps.append(E('button', { class: 'btn big primary', style: 'margin-top:6px', onclick: () => this.flatDialog(o), html: icon('flat', 16) + 'Développé à plat (DXF)' }));
     } else if (o.type === 'weld') {
       ps.append(this.numField('Gorge a', o.params.a, (v) => set(() => { o.params.a = Math.max(1, v); this.weldA = o.params.a; }), 'mm', 'p.a'));
@@ -833,14 +986,20 @@ class App {
       ps.append(this.numField('Angle', o.params.angle, (v) => set(() => { o.params.angle = Math.min(360, Math.max(1, v)); }), '°', 'p.angle'));
       ps.append(this.sketchLink(o));
     } else if (o.type === 'hole') {
-      ps.append(this.selField('Type', o.params.kind, ['simple', 'lamage', 'fraisage'], (v) => set(() => { o.params.kind = v; }), 'p.kind'));
-      ps.append(this.numField('Diamètre', o.params.d, (v) => set(() => { o.params.d = Math.max(0.1, v); }), 'mm', 'p.d'));
+      ps.append(this.selField('Type', o.params.kind, HOLE_KINDS.map(([v, l]) => ({ v, l })), (v) => set(() => {
+        o.params.kind = v;
+        if (v === 'taraudage') { o.params.thread = o.params.thread && THREADS[o.params.thread] ? o.params.thread : tapFor(o.params.d); o.params.d = THREADS[o.params.thread][1]; if (/^Perçage/.test(o.name)) o.name = 'Taraudage ' + o.params.thread; }
+        if ((v === 'lamage' || v === 'fraisage') && !(o.params.D2 > o.params.d)) { o.params.D2 = Math.round(o.params.d * 1.8 * 10) / 10; if (!(o.params.h2 > 0)) o.params.h2 = Math.round(o.params.d * 0.9 * 10) / 10; }
+      }), 'p.kind'));
+      if (o.params.kind === 'taraudage') ps.append(this.selField('Filetage', o.params.thread, Object.keys(THREADS).map((k) => ({ v: k, l: `${k} × ${fmtIn(THREADS[k][0])} (foret Ø${fmtIn(THREADS[k][1])})` })), (v) => set(() => { o.params.thread = v; o.params.d = THREADS[v][1]; if (/^(Perçage|Taraudage)/.test(o.name)) o.name = 'Taraudage ' + v; }), 'p.thread'));
+      ps.append(this.numField(o.params.kind === 'taraudage' ? 'Ø de perçage' : 'Diamètre', o.params.d, (v) => { if (v < 0.1) return this.toast('Diamètre trop petit (minimum 0,1 mm)', true) || this.renderProps(); set(() => { o.params.d = v; }); }, 'mm', 'p.d'));
       const th = E('input', { type: 'checkbox', checked: o.params.through, onchange: () => set(() => { o.params.through = th.checked; }) });
       ps.append(E('div', { class: 'field' }, E('label', {}, 'Débouchant'), th, E('span', { class: 'unit' })));
-      if (!o.params.through) ps.append(this.numField('Profondeur', o.params.depth, (v) => set(() => { o.params.depth = Math.max(0.1, v); }), 'mm', 'p.depth'));
-      if (o.params.kind !== 'simple') {
-        ps.append(this.numField(o.params.kind === 'lamage' ? 'Ø lamage' : 'Ø fraisure', o.params.D2, (v) => set(() => { o.params.D2 = v; }), 'mm', 'p.D2'));
-        if (o.params.kind === 'lamage') ps.append(this.numField('Profondeur lamage', o.params.h2, (v) => set(() => { o.params.h2 = v; }), 'mm', 'p.h2'));
+      if (!o.params.through) ps.append(this.numField('Profondeur', o.params.depth, (v) => { if (v < 0.1) return this.toast('Profondeur trop petite (minimum 0,1 mm)', true) || this.renderProps(); set(() => { o.params.depth = v; }); }, 'mm', 'p.depth'));
+      if (o.params.kind === 'lamage' || o.params.kind === 'fraisage') {
+        ps.append(this.numField(o.params.kind === 'lamage' ? 'Ø lamage' : 'Ø fraisure', o.params.D2, (v) => { if (!(v > o.params.d)) return this.toast(`Le Ø de ${o.params.kind} doit être plus grand que le Ø du trou (${fmtIn(o.params.d)} mm)`, true) || this.renderProps(); set(() => { o.params.D2 = v; }); }, 'mm', 'p.D2'));
+        if (o.params.kind === 'lamage') ps.append(this.numField('Profondeur lamage', o.params.h2, (v) => { if (v < 0.1) return this.toast('Profondeur de lamage trop petite (minimum 0,1 mm)', true) || this.renderProps(); set(() => { o.params.h2 = v; }); }, 'mm', 'p.h2'));
+        if (!(o.params.D2 > o.params.d)) ps.append(E('div', { class: 'errbox' }, `Ø de ${o.params.kind} plus petit que le trou : il est ignoré.`));
       }
     } else if (o.type === 'mesh') {
       const b = this.model.blobs.get(o.params.blob);
@@ -893,12 +1052,15 @@ class App {
             const g = f.geom.clone().applyMatrix4(this.model.worldMatrix(o));
             g.computeBoundingBox();
             const sz = g.boundingBox.getSize(new THREE.Vector3());
-            const vol = Model.volume(f.geom);
-            const mass = (vol / 1000) * (MATERIALS[o.material]?.density || 1);
+            const vol = this.model.objectVolume(o);
+            const rho = MATERIALS[o.material]?.density || 1;
+            const mass = (vol / 1000) * rho;
+            const cg = Model.massProps(g).center;
             info.append(E('div', { class: 'info' },
               E('span', {}, 'Encombrement'), E('b', {}, `${fmt(sz.x, 1)} × ${fmt(sz.y, 1)} × ${fmt(sz.z, 1)} mm`),
               E('span', {}, 'Volume'), E('b', {}, `${fmt(vol / 1000, 2)} cm³`),
-              E('span', {}, 'Masse'), E('b', {}, mass >= 1000 ? `${fmt(mass / 1000, 3)} kg` : `${fmt(mass, 1)} g`)));
+              E('span', {}, 'Masse'), E('b', { title: `Masse volumique : ${fmtIn(rho * 1000)} kg/m³` }, mass >= 1000 ? `${fmt(mass / 1000, 3)} kg` : `${fmt(mass, 1)} g`),
+              ...(cg ? [E('span', {}, 'Centre de gravité'), E('b', {}, `${fmt(cg.x, 1)} ; ${fmt(cg.y, 1)} ; ${fmt(cg.z, 1)}`)] : [])));
           }
         } catch { /* géométrie invalide */ }
       }
@@ -911,6 +1073,19 @@ class App {
       E('button', { class: 'btn', onclick: () => this.patternDialog('lin'), html: icon('patlin', 15) + 'Répéter' }),
       E('button', { class: 'btn', onclick: () => { o.visible = !o.visible; this.commit(); this.refresh(); }, html: icon(o.visible ? 'eyeoff' : 'eye', 15) + (o.visible ? 'Masquer' : 'Afficher') }),
       E('button', { class: 'btn danger', onclick: () => this.deleteSel(), html: icon('trash', 15) + 'Supprimer' })));
+  }
+
+  /** Message d'erreur si la valeur v du paramètre d d'un volume de base est impossible, sinon null */
+  basicParamError(o, d, v) {
+    const min = d.min ?? 0;
+    if (!Number.isFinite(v)) return 'Valeur invalide';
+    if (v < min) return min > 0 ? `${d.label} : minimum ${fmtIn(min)} ${d.unit || ''}`.trim() : `${d.label} : la valeur ne peut pas être négative`;
+    if (v > 1e6) return `${d.label} : valeur trop grande (maximum 1 000 000 mm)`;
+    const p = { ...o.params, [d.k]: v };
+    if (o.type === 'tube' && p.di >= p.de) return 'Le Ø intérieur doit être plus petit que le Ø extérieur';
+    if (o.type === 'torus' && p.d >= p.D) return 'Le Ø de section doit être plus petit que le Ø moyen';
+    if (o.type === 'cone' && p.d1 < 0.1 && p.d2 < 0.1) return 'Au moins un des deux diamètres doit être non nul';
+    return null;
   }
 
   sketchLink(o) {
@@ -952,13 +1127,15 @@ class App {
   renderSketchProps(p) {
     const ed = this.editor, o = ed.obj;
     p.append(E('div', { class: 'ph', html: icon('sketch', 22) }, E('input', { value: this.model.displayName(o), 'data-k': 'skname', onchange: (e) => { o.name = e.target.value; this.commit(); this.renderTree(); } })));
-    const loops = findLoops(o.params.entities).length;
-    p.append(E('div', { class: 'sec' }, E('h4', {}, 'Esquisse'), E('div', { class: loops ? 'note' : 'note', html: loops ? `✅ <b>${loops} contour(s) fermé(s)</b> détecté(s) : prêt à extruder.` : '⚠️ Aucun contour fermé pour l\'instant. Fermez un profil pour pouvoir créer un volume.' })));
+    const diag = sketchIssues(o.params.entities), loops = diag.loops;
+    p.append(E('div', { class: 'sec' }, E('h4', {}, 'Esquisse'), E('div', { class: 'note', html: loops && !diag.blocking ? `✅ <b>${loops} contour(s) fermé(s)</b> détecté(s) : prêt à extruder.` : loops ? `⛔ <b>${loops} contour(s) fermé(s)</b> mais profil invalide :` : '⚠️ Aucun contour fermé pour l\'instant. Fermez un profil pour pouvoir créer un volume.' }),
+      ...diag.issues.map((t) => E('div', { class: 'note sk-issue' }, '⚠️ ' + t))));
     if (ed.tool === 'polygon') {
       const s = E('div', { class: 'sec' }, E('h4', {}, 'Polygone'));
       s.append(this.numField('Nombre de côtés', ed.polySides, (v) => { ed.polySides = Math.max(3, Math.round(v)); this.renderProps(); }, '', 'polyn'));
       p.append(s);
     }
+    for (const i of ed.selected) if (!o.params.entities[i]) ed.selected.delete(i);
     const sel = [...ed.selected];
     if (sel.length === 1) {
       const e = o.params.entities[sel[0]];
@@ -967,13 +1144,15 @@ class App {
         const [k, i] = path.split('.');
         const val = i != null ? e[k][+i] : e[k];
         s.append(this.numField(label, val, (v) => {
-          if (i != null) { const old = e[k].slice(); const nw = e[k].slice(); nw[+i] = v; if (e.type === 'line' || e.type === 'slot') ed.movePoint(old, nw); e[k] = nw; } else e[k] = k === 'n' ? Math.max(3, Math.round(v)) : v;
+          if (k === 'r' && !(v > 0)) { this.toast('Le rayon doit être strictement positif', true); return this.renderProps(); }
+          if ((k === 'w' || k === 'h') && Math.abs(v) < 1e-6) { this.toast('La largeur et la hauteur ne peuvent pas être nulles', true); return this.renderProps(); }
+          if (i != null) { const old = e[k].slice(); const nw = e[k].slice(); nw[+i] = v; if ((e.type === 'line' || e.type === 'slot') && Math.hypot(nw[0] - e[k === 'a' ? 'b' : 'a'][0], nw[1] - e[k === 'a' ? 'b' : 'a'][1]) < 1e-6) { this.toast('Les deux extrémités seraient confondues', true); return this.renderProps(); } if (e.type === 'line' || e.type === 'slot') ed.movePoint(old, nw); e[k] = nw; } else e[k] = k === 'n' ? Math.max(3, Math.round(v)) : v;
           this.sketchChanged();
         }, /a0|a1|rot/.test(k) ? '°' : k === 'n' ? '' : 'mm', 'e.' + path));
       }
-      if (e.type === 'circle') s.append(this.numField('Diamètre', e.r * 2, (v) => { e.r = v / 2; this.sketchChanged(); }, 'mm', 'e.diam'));
+      if (e.type === 'circle') s.append(this.numField('Diamètre', e.r * 2, (v) => { if (!(v > 0)) { this.toast('Le diamètre doit être strictement positif', true); return this.renderProps(); } e.r = v / 2; this.sketchChanged(); }, 'mm', 'e.diam'));
       if (e.type === 'line') {
-        s.append(this.numField('Longueur', Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]), (v) => { this.setLineLength(e, v); }, 'mm', 'e.len'));
+        s.append(this.numField('Longueur', Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]), (v) => { if (!(v > 0)) { this.toast('La longueur doit être strictement positive', true); return this.renderProps(); } this.setLineLength(e, v); }, 'mm', 'e.len'));
         s.append(this.numField('Angle', (Math.atan2(e.b[1] - e.a[1], e.b[0] - e.a[0]) * 180) / Math.PI, (v) => { const L = Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]); const nb = [e.a[0] + L * Math.cos(v * DEG), e.a[1] + L * Math.sin(v * DEG)]; ed.movePoint(e.b, nb); e.b = nb; this.sketchChanged(); }, '°', 'e.ang'));
       }
       p.append(s);
@@ -983,7 +1162,7 @@ class App {
     if (sel.length) {
       const c = (lab, k) => E('button', { class: 'btn', onclick: () => ed.constrain(k) }, lab);
       p.append(E('div', { class: 'sec' }, E('h4', {}, 'Contraintes'), E('div', { class: 'btnrow' }, c('Horizontal', 'H'), c('Vertical', 'V'), c('Parallèle', 'parallel'), c('Perpendiculaire', 'perp'), c('Égal', 'equal'), c('Concentrique', 'concentric')),
-        E('div', { class: 'note' }, 'Astuce : glissez les points à la souris (outil Sélection) ; les lignes connectées suivent. Cliquez une cote affichée pour la modifier.')));
+        E('div', { class: 'note' }, 'Astuce : glissez les points à la souris (outil Sélection) ; les lignes connectées suivent. Cliquez une cote affichée pour la modifier (outil Sélection).')));
     }
     p.append(E('div', { class: 'sec' }, E('h4', {}, 'Saisie au clavier'), E('div', { class: 'note', html: `Pendant un tracé, tapez directement une valeur puis <span class="kbd">Entrée</span> :<br>
       • ligne : <span class="kbd">50</span> (longueur), <span class="kbd">50&lt;30</span> (longueur&lt;angle), <span class="kbd">20;10</span> (dx;dy)<br>
@@ -1069,11 +1248,15 @@ class App {
 
   restoreAutosave() {
     try {
-      this.model.fromFile(localStorage.getItem('formacad.autosave'));
+      const meta = this.model.fromFile(localStorage.getItem('formacad.autosave'));
+      if (meta.name) this.docName = meta.name;
       this.selection = [];
+      this.undoStack = [];
       this.commit(false);
+      this.markSaved();
       this.refresh();
       this.setStdView('iso');
+      if (meta.missing) this.toast(`${meta.missing} corps importé(s) trop volumineux n'ont pas été conservés par la sauvegarde automatique : réimportez-les ou ouvrez votre fichier .fcad`, true);
     } catch (e) { this.toast('Impossible de restaurer : ' + e.message, true); }
   }
 
@@ -1191,6 +1374,7 @@ class App {
   }
 
   startPlace(spec, opts = {}) {
+    if (this.isMobile()) this.setSheet('none');
     if (this.mode === 'sketch') this.exitSketch();
     if (this.mode !== 'normal') this.cancelMode();
     let geom;
@@ -1434,6 +1618,7 @@ class App {
     banner.innerHTML = '';
     banner.append(E('span', {}, '✏️ Mode esquisse : ' + this.model.displayName(o)), E('button', { onclick: () => this.exitSketch() }, 'Terminer ✓'));
     banner.classList.remove('hidden');
+    document.body.classList.add('sketching');
     this.editor.setTool(o.params.entities.length ? 'select' : 'line');
     this.refresh();
     this.renderSketchDims();
@@ -1448,6 +1633,7 @@ class App {
     this.viewer.setNavMode('normal');
     this.viewer.setOrtho(this.prevOrtho);
     $('#sketchbanner').classList.add('hidden');
+    document.body.classList.remove('sketching');
     $('#cursorLabel').classList.add('hidden');
     $('#skdims')?.remove();
     const empty = !o.params.entities.length;
@@ -1464,7 +1650,7 @@ class App {
     }
   }
 
-  updateSketchUI() { this.renderRibbon(); this.renderProps(); this.refreshHint(); this.editor?.drawPreview(); }
+  updateSketchUI() { this.renderRibbon(); this.renderProps(); this.refreshHint(); this.renderSketchDims(); this.editor?.drawPreview(); }
 
   sketchChanged(commit = true) {
     if (commit) this.commit();
@@ -1495,7 +1681,8 @@ class App {
   fromSketch(kind, sk = null) {
     sk = sk || this.findSketch();
     if (!sk) return this.toast('Sélectionnez d\'abord une esquisse (ou créez-en une)', true);
-    if (!findLoops(sk.params.entities).length) return this.toast('L\'esquisse ne contient aucun contour fermé', true);
+    const skErr = sketchVolumeError(sk.params.entities, kind);
+    if (skErr) return this.toast(skErr, true);
     const proceed = (target) => {
       if (this.mode === 'sketch') this.exitSketch(true);
       const count = this.model.objects.filter((o) => o.type === kind || (kind === 'pocket' && o.type === 'extrude')).length + 1;
@@ -1532,7 +1719,8 @@ class App {
     if (!this.model.objects.some((o) => this.model.isSolid(o) && !o.role)) return this.toast('Ajoutez d\'abord un solide à percer', true);
     const st = this.lastHole || { kind: 'simple', d: 6.6, depth: 10, through: true, D2: 11, h2: 6.5 };
     const preset = E('select', {}, E('option', { value: '' }, '— Personnalisé —'), ...Object.entries(HOLE_PRESETS).map(([k, v]) => E('option', { value: v }, k)));
-    const kind = E('select', {}, ...['simple', 'lamage', 'fraisage'].map((k) => E('option', { value: k, selected: st.kind === k }, { simple: 'Trou simple', lamage: 'Lamage (vis CHC)', fraisage: 'Fraisage (vis FHC)' }[k])));
+    const kind = E('select', {}, ...HOLE_KINDS.map(([k, l]) => E('option', { value: k, selected: st.kind === k }, l)));
+    const thread = E('select', {}, ...Object.keys(THREADS).map((k) => E('option', { value: k, selected: (st.thread || 'M6') === k }, `${k} × ${fmtIn(THREADS[k][0])} (foret Ø${fmtIn(THREADS[k][1])})`)));
     const d = E('input', { type: 'text', value: fmtIn(st.d) });
     const through = E('input', { type: 'checkbox', checked: st.through });
     const depth = E('input', { type: 'text', value: fmtIn(st.depth) });
@@ -1544,20 +1732,46 @@ class App {
       d.value = fmtIn(+preset.value);
       const cb = CB[+preset.value];
       if (cb) { D2.value = fmtIn(cb[0]); h2.value = fmtIn(cb[1]); }
+      const tap = /^Taraudage (M\d+)/.exec(preset.selectedOptions[0].textContent);
+      if (tap && THREADS[tap[1]]) { kind.value = 'taraudage'; thread.value = tap[1]; }
+      else if (kind.value === 'taraudage') kind.value = 'simple';
+      sync();
     });
+    const sync = () => {
+      const k = kind.value;
+      if (k === 'taraudage') d.value = fmtIn(THREADS[thread.value][1]);
+      threadRow.style.display = k === 'taraudage' ? '' : 'none';
+      D2row.style.display = h2row.style.display = k === 'lamage' || k === 'fraisage' ? '' : 'none';
+      if (k === 'fraisage') h2row.style.display = 'none';
+      depthRow.style.display = through.checked ? 'none' : '';
+    };
+    kind.addEventListener('change', sync);
+    thread.addEventListener('change', sync);
+    through.addEventListener('change', sync);
     const F = (l, i, u = 'mm') => E('div', { class: 'field' }, E('label', {}, l), i, E('span', { class: 'unit' }, u));
+    const threadRow = F('Filetage (ISO gros pas)', thread, ''), depthRow = F('Profondeur', depth), D2row = F('Ø lamage / fraisure', D2), h2row = F('Profondeur du lamage', h2);
     this.modal(E('div', {},
       E('h2', { html: icon('hole', 22) + 'Perçage' }),
-      F('Norme / usage', preset, ''), F('Type', kind, ''), F('Diamètre', d), F('Débouchant', through, ''), F('Profondeur (si non débouchant)', depth),
-      F('Ø lamage / fraisure', D2), F('Profondeur du lamage', h2),
+      F('Norme / usage', preset, ''), F('Type', kind, ''), threadRow, F('Diamètre', d), F('Débouchant', through, ''), depthRow,
+      D2row, h2row,
       E('div', { class: 'note' }, 'Après validation, cliquez sur les faces à percer (plusieurs clics possibles). Le perçage reste modifiable.'),
       E('div', { class: 'actions' }, E('button', { class: 'btn', onclick: () => this.closeModal() }, 'Annuler'),
         E('button', { class: 'btn primary', onclick: () => {
-          const p = { kind: kind.value, d: evalNum(d.value) || 5, through: through.checked, depth: evalNum(depth.value) || 10, D2: evalNum(D2.value) || 10, h2: evalNum(h2.value) || 5 };
+          const p = { kind: kind.value, d: evalNum(d.value), through: through.checked, depth: evalNum(depth.value), D2: evalNum(D2.value), h2: evalNum(h2.value) };
+          if (p.kind === 'taraudage') { p.thread = thread.value; p.d = THREADS[p.thread][1]; }
+          const err = !(p.d >= 0.1) ? 'Diamètre invalide (minimum 0,1 mm)'
+            : !p.through && !(p.depth >= 0.1) ? 'Profondeur invalide (minimum 0,1 mm)'
+              : (p.kind === 'lamage' || p.kind === 'fraisage') && !(p.D2 > p.d) ? `Le Ø de ${p.kind} doit être plus grand que le Ø du trou`
+                : p.kind === 'lamage' && !(p.h2 >= 0.1) ? 'Profondeur du lamage invalide' : null;
+          if (err) return this.toast(err, true);
+          if (!(p.depth >= 0.1)) p.depth = 10;
+          if (!(p.D2 > 0)) p.D2 = p.d * 1.8;
+          if (!(p.h2 > 0)) p.h2 = p.d;
           this.lastHole = p;
           this.closeModal();
-          this.startPlace({ type: 'hole', params: p, name: `Perçage Ø${fmt(p.d)}` }, { target: true, hint: '🔩 Cliquez sur les faces à percer — Échap pour terminer' });
+          this.startPlace({ type: 'hole', params: p, name: p.kind === 'taraudage' ? `Taraudage ${p.thread}` : `Perçage Ø${fmt(p.d)}` }, { target: true, hint: '🔩 Cliquez sur les faces à percer — Échap pour terminer' });
         } }, 'Placer les trous'))));
+    sync();
   }
 
   // ================================================================ modifications
@@ -1603,7 +1817,8 @@ class App {
   }
 
   duplicate() {
-    const sel = this.selObjs();
+    // un enfant dont le parent est aussi sélectionné est déjà copié avec lui
+    const sel = this.selObjs().filter((o, _, all) => !all.some((a) => a !== o && this.isDescendant(o, a)));
     if (!sel.length) return;
     const ids = sel.map((o) => {
       const c = this.cloneDeep(o);
@@ -1664,6 +1879,56 @@ class App {
     this.toast(`${N} exemplaires`);
   }
 
+  mirrorDialog() {
+    const sel = this.selObjs().filter((o) => o.type !== 'sketch');
+    if (!sel.length) return this.toast('Sélectionnez un ou plusieurs solides', true);
+    const plane = E('select', {}, ...[['X', 'Plan YZ (inverse X)'], ['Y', 'Plan XZ (inverse Y)'], ['Z', 'Plan XY (inverse Z)']].map(([v, l]) => E('option', { value: v }, l)));
+    const off = E('input', { type: 'text', value: '0' });
+    const F = (l, i, u = 'mm') => E('div', { class: 'field' }, E('label', {}, l), i, E('span', { class: 'unit' }, u));
+    this.modal(E('div', {},
+      E('h2', { html: icon('mirror', 22) + 'Symétrie' }),
+      E('p', { style: 'color:var(--muted);margin-top:0' }, `${sel.length} objet(s) : une copie symétrique est créée, l'original est conservé.`),
+      F('Plan de symétrie', plane, ''), F('Position du plan (X, Y ou Z)', off),
+      E('div', { class: 'note' }, 'Plan dans le repère global (ou du parent pour un perçage). La vis et les écrous du catalogue gardent un filetage à droite.'),
+      E('div', { class: 'actions' }, E('button', { class: 'btn', onclick: () => this.closeModal() }, 'Annuler'),
+        E('button', { class: 'btn primary', onclick: () => {
+          const v = evalNum(off.value);
+          if (v == null) return this.toast('Position du plan invalide', true);
+          this.closeModal();
+          this.mirror(sel, plane.value, v);
+        } }, 'Créer la copie'))));
+  }
+
+  /** Copie symétrique : géométrie miroir (drapeau mirror = x → -x local) et pose réfléchie */
+  mirror(objs, axis, off = 0) {
+    const i = { X: 0, Y: 1, Z: 2 }[axis];
+    const R = new THREE.Matrix4().makeScale(...[0, 1, 2].map((k) => (k === i ? -1 : 1)));
+    R.setPosition(...[0, 1, 2].map((k) => (k === i ? 2 * off : 0)));
+    const Sx = new THREE.Matrix4().makeScale(-1, 1, 1);
+    const keepThread = (o) => o.type === 'part' && familyById(o.params.family)?.cat === 'Visserie';
+    const setLocal = (c, m) => {
+      const pos = new THREE.Vector3(), q = new THREE.Quaternion(), sc = new THREE.Vector3();
+      m.decompose(pos, q, sc);
+      const e = new THREE.Euler().setFromQuaternion(q, 'XYZ');
+      c.pos = [pos.x, pos.y, pos.z].map((v) => Math.round(v * 1e4) / 1e4);
+      c.rot = [e.x, e.y, e.z].map((v) => Math.round((v / DEG) * 1e4) / 1e4);
+    };
+    const copy = (o, parent, local) => {
+      const c = this.model.add({ ...structuredClone(o), parent, mirror: keepThread(o) ? o.mirror : !o.mirror });
+      if (o.name) c.name = o.name + ' (sym.)';
+      setLocal(c, local);
+      // enfants : repère local conjugué par la symétrie, géométrie symétrisée à son tour
+      for (const k of this.model.children(o.id)) if (k.type !== 'sketch') copy(k, c.id, Sx.clone().multiply(this.model.localMatrix(k)).multiply(Sx));
+      return c;
+    };
+    const roots = objs.filter((o, _, all) => !all.some((a) => a !== o && this.isDescendant(o, a)));
+    const ids = roots.map((o) => copy(o, o.parent, R.clone().multiply(this.model.localMatrix(o)).multiply(Sx)).id);
+    this.commit();
+    this.selection = ids;
+    this.refresh();
+    this.toast(`Copie symétrique créée (plan ${{ X: 'YZ', Y: 'XZ', Z: 'XY' }[axis]})`);
+  }
+
   dropToGround() {
     for (const o of this.selObjs()) {
       if (o.parent != null || o.type === 'sketch') continue;
@@ -1690,8 +1955,15 @@ class App {
     const o = this.selObjs()[0];
     const f = this.model.finalGeometry(o);
     if (!f) return;
-    for (const c of this.model.children(o.id)) this.model.remove(c.id);
-    const key = 'b' + Date.now().toString(36);
+    for (const c of this.model.children(o.id)) {
+      if (c.role) { this.model.remove(c.id); continue; }
+      // enfant non consommé par un booléen : conservé à sa place
+      const wm = this.model.worldMatrix(c);
+      c.parent = o.parent;
+      this.model.setWorldMatrix(c, wm);
+    }
+    delete o.mirror;
+    const key = 'b' + Date.now().toString(36) + this.model.nextId;
     this.model.blobs.set(key, { position: new Float32Array(f.geom.getAttribute('position').array) });
     o.name = this.model.displayName(o);
     o.type = 'mesh';
@@ -1716,10 +1988,7 @@ class App {
     if (!src.length) return this.toast('Sélectionnez une pièce plane (esquisse, tôle, plaque, extrusion) à découper ou usiner', true);
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem('formacad.cam') || '{}'); } catch { /* rien */ }
-    const D = {
-      laser: { comp: 0.3, feed: 3000, on: 'M3', off: 'M5', pierce: 0.3, lead: 3 }, plasma: { comp: 1.6, feed: 2500, on: 'M3', off: 'M5', pierce: 0.6, lead: 5 },
-      oxy: { comp: 2, feed: 500, on: 'M3', off: 'M5', pierce: 15, lead: 8 }, mill: { comp: 6, feed: 800, spindle: 12000, plungeFeed: 200, safeZ: 5, stepDown: 1.5, drillMax: 0 },
-    };
+    const D = FAB.CAM_DEFAULTS;
     const o = { process, ...D[process], ...(saved[process] || {}) };
     const n = (v) => E('input', { type: 'text', inputmode: 'decimal', value: fmtIn(v), style: 'width:90px' });
     const Fl = (l, i, u = '') => E('div', { class: 'field' }, E('label', {}, l), i, E('span', { class: 'unit' }, u));
@@ -1728,7 +1997,7 @@ class App {
     const pick = E('select', {}, ...src.map((s, i) => E('option', { value: i }, this.model.displayName(s.o) + (s.thickness ? ` (ép. ${fmt(s.thickness)})` : ''))));
     const mill = process === 'mill';
     const f = {
-      comp: n(mill ? o.comp : o.comp), feed: n(o.feed), lead: n(o.lead ?? 0), pierce: n(o.pierce ?? 0), on: E('input', { type: 'text', value: o.on || 'M3', style: 'width:90px' }), off: E('input', { type: 'text', value: o.off || 'M5', style: 'width:90px' }),
+      comp: n(o.comp), feed: n(o.feed), zTravel: n(o.zTravel ?? 0), zCut: n(o.zCut ?? 0), lead: n(o.lead ?? 0), pierce: n(o.pierce ?? 0), on: E('input', { type: 'text', value: o.on || 'M3', style: 'width:90px' }), off: E('input', { type: 'text', value: o.off || 'M5', style: 'width:90px' }),
       spindle: n(o.spindle ?? 12000), plungeFeed: n(o.plungeFeed ?? 200), safeZ: n(o.safeZ ?? 5), stepDown: n(o.stepDown ?? 1.5), depth: n(src[0].thickness || 5), drillMax: n(o.drillMax ?? 0),
     };
     const prev = E('div', { class: 'cam-prev' }), stats = E('div', { class: 'info', style: 'margin:8px 0' });
@@ -1737,13 +2006,13 @@ class App {
       const v = (k) => evalNum(f[k].value) ?? 0;
       const opt = mill
         ? { process, comp: v('comp') / 2, feed: v('feed'), spindle: v('spindle'), plungeFeed: v('plungeFeed'), safeZ: v('safeZ'), stepDown: v('stepDown'), depth: v('depth'), drillMax: v('drillMax') }
-        : { process, comp: v('comp') / 2, feed: v('feed'), lead: v('lead'), pierce: v('pierce'), on: f.on.value.trim() || 'M3', off: f.off.value.trim() || 'M5' };
+        : { process, comp: v('comp') / 2, feed: v('feed'), lead: v('lead'), pierce: v('pierce'), zTravel: v('zTravel'), zCut: v('zCut'), on: f.on.value.trim() || 'M3', off: f.off.value.trim() || 'M5' };
       return opt;
     };
+    pick.addEventListener('change', () => { const t = src[+pick.value].thickness; if (mill && t) f.depth.value = fmtIn(t); });
     const update = () => {
       const s = src[+pick.value];
       const opt = read();
-      if (mill) f.depth.dataset.k = 'depth';
       const tp = FAB.toolpaths(s.entities, { comp: opt.comp, lead: opt.lead || 0, drillMax: opt.drillMax || 0 });
       result = FAB.gcode(tp, { ...opt, name: this.model.displayName(s.o) });
       try { const sv = JSON.parse(localStorage.getItem('formacad.cam') || '{}'); const { process: _p, ...rest } = opt; sv[process] = { ...rest, comp: opt.comp * 2 }; localStorage.setItem('formacad.cam', JSON.stringify(sv)); } catch { /* rien */ }
@@ -1755,26 +2024,28 @@ class App {
       const P = ([x, y]) => `${(x - x0 + m).toFixed(2)} ${(y1 - y + m).toFixed(2)}`;
       const path = (pts, closed) => 'M' + pts.map(P).join('L') + (closed ? 'Z' : '');
       let cur = [0, 0], rap = '';
-      for (const p of tp.paths) { const st = p.lead || p.pts[0]; rap += `M${P(cur)}L${P(st)}`; cur = p.pts[0]; }
+      // même ordre que le programme : perçages G81 d'abord (fraisage), puis contours
       for (const d of tp.drills) { rap += `M${P(cur)}L${P(d.c)}`; cur = d.c; }
+      for (const p of tp.paths) { const st = p.lead || p.pts[0]; rap += `M${P(cur)}L${P(st)}`; cur = p.pts[0]; }
       prev.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="100%" height="100%"><rect width="100%" height="100%" fill="#fff"/>
         ${loops.map((l) => `<path d="${path(l.pts, true)}" fill="${l.hole ? '#fff' : '#eef3f8'}" stroke="#9aa4ad" stroke-width="${sw}"/>`).join('')}
         <path d="${rap}" fill="none" stroke="#e53935" stroke-width="${sw * 0.8}" stroke-dasharray="${sw * 4} ${sw * 3}"/>
-        ${tp.paths.map((p, i) => `<path d="${(p.lead ? `M${P(p.lead)}L${P(p.pts[0])}` : '') + path(p.pts, true)}" fill="none" stroke="#1565c0" stroke-width="${sw * 1.4}"/><text x="${(p.pts[0][0] - x0 + m).toFixed(1)}" y="${(y1 - p.pts[0][1] + m).toFixed(1)}" font-size="${sw * 12}" fill="#1565c0">${i + 1}</text>`).join('')}
+        ${tp.paths.map((p, i) => `<path d="${(p.lead ? `M${P(p.lead)}L${P(p.pts[0])}` : '') + path(p.pts, true)}" fill="none" stroke="#1565c0" stroke-width="${sw * 1.4}"/>${p.lead ? `<circle cx="${(p.lead[0] - x0 + m).toFixed(2)}" cy="${(y1 - p.lead[1] + m).toFixed(2)}" r="${sw * 2.5}" fill="#e53935"/>` : ''}<text x="${(p.pts[0][0] - x0 + m).toFixed(1)}" y="${(y1 - p.pts[0][1] + m).toFixed(1)}" font-size="${sw * 12}" fill="#1565c0">${i + 1}</text>`).join('')}
         ${tp.drills.map((d) => `<circle cx="${(d.c[0] - x0 + m).toFixed(2)}" cy="${(y1 - d.c[1] + m).toFixed(2)}" r="${d.d / 2}" fill="none" stroke="#2e7d32" stroke-width="${sw * 1.4}"/>`).join('')}</svg>`;
       stats.innerHTML = '';
       stats.append(E('span', {}, 'Longueur de coupe'), E('b', {}, `${fmt(result.length / 1000, 2)} m`), E('span', {}, mill ? 'Contours × passes' : 'Amorçages'), E('b', {}, mill ? `${result.pierces} × ${result.passes}` : String(result.pierces)),
         E('span', {}, mill ? 'Perçages (G81)' : 'Rapides'), E('b', {}, mill ? String(result.drills) : `${fmt(result.rapid / 1000, 2)} m`), E('span', {}, 'Temps estimé'), E('b', {}, `${fmt(result.minutes, 1)} min`));
+      for (const w of [...result.warnings, ...(opt.feed > 0 ? [] : ['Avance nulle : renseignez la vitesse de coupe'])]) stats.append(E('span', { style: 'grid-column:1/-1;color:var(--danger, #c62828)' }, '⚠ ' + w));
     };
     for (const i of [pick, ...Object.values(f)]) { i.addEventListener('change', update); }
     const opts = mill
       ? [Fl('Ø de la fraise', f.comp, 'mm'), Fl('Profondeur totale', f.depth, 'mm'), Fl('Profondeur par passe', f.stepDown, 'mm'), Fl('Avance', f.feed, 'mm/min'), Fl('Avance de plongée', f.plungeFeed, 'mm/min'), Fl('Vitesse de broche', f.spindle, 'tr/min'), Fl('Z de sécurité', f.safeZ, 'mm'), Fl('Percer (G81) les trous ≤', f.drillMax, 'mm')]
-      : [Fl('Saignée (largeur de coupe)', f.comp, 'mm'), Fl('Vitesse de coupe', f.feed, 'mm/min'), Fl('Amorçage (lead-in)', f.lead, 'mm'), Fl('Temporisation de perçage', f.pierce, 's'), Fl('Code allumage', f.on), Fl('Code extinction', f.off)];
+      : [Fl('Saignée (largeur de coupe)', f.comp, 'mm'), Fl('Vitesse de coupe', f.feed, 'mm/min'), Fl('Amorçage (lead-in)', f.lead, 'mm'), Fl('Temporisation de perçage', f.pierce, 's'), Fl('Z de déplacement (0 = machine)', f.zTravel, 'mm'), Fl('Z de coupe', f.zCut, 'mm'), Fl('Code allumage', f.on), Fl('Code extinction', f.off)];
     this.modal(E('div', {},
       E('h2', { html: icon('cnc', 22) + 'Programme CN (G-code)' }),
       E('div', { class: 'cam-wrap' }, prev, E('div', { class: 'cam-opts' },
         Fl('Procédé', proc), Fl('Pièce', pick), E('h4', {}, 'Paramètres'), ...opts, stats,
-        E('div', { class: 'note' }, mill ? 'Contournage avec compensation du rayon d\'outil (extérieurs à l\'extérieur, trous à l\'intérieur). Vérifiez toujours en simulation avant usinage.' : 'Compensation de la demi-saignée intégrée, trous découpés avant le contour extérieur, amorçage dans la chute. Vérifiez toujours en simulation avant découpe.'),
+        E('div', { class: 'note' }, mill ? 'Contournage avec compensation du rayon d\'outil (extérieurs à l\'extérieur, trous à l\'intérieur). Vérifiez toujours en simulation avant usinage.' : 'Compensation de la demi-saignée intégrée, contours intérieurs découpés avant le contour extérieur, amorçage (point rouge) dans la chute, ordre au plus proche voisin. Z de déplacement > 0 : relevage de la tête entre les coupes. Vérifiez toujours en simulation avant découpe.'),
         E('button', { class: 'btn big primary', style: 'margin-top:10px', onclick: () => { if (result) { download(result.text, safeName(this.model.displayName(src[+pick.value].o)) + (mill ? '_fraisage' : '_' + process) + '.nc', 'text/plain'); this.toast('Programme G-code exporté (.nc)'); } }, html: icon('export', 16) + 'Télécharger le G-code (.nc)' }),
         E('button', { class: 'btn big', style: 'margin-top:6px', onclick: () => { if (result) { this.modal(E('div', {}, E('h2', {}, 'G-code'), E('pre', { style: 'max-height:70vh;overflow:auto;font-size:12px;background:var(--panel2);padding:10px;border-radius:8px' }, result.text.slice(0, 200000)), E('div', { class: 'actions' }, E('button', { class: 'btn', onclick: () => this.camDialog(process) }, 'Retour')))); } } }, 'Voir le code'),
         E('button', { class: 'btn big', style: 'margin-top:6px', onclick: () => this.closeModal() }, 'Fermer')))));
@@ -1835,15 +2106,16 @@ class App {
     const gcodeSheet = () => {
       if (!res?.sheets.length) return;
       const k = Math.max(0, Math.min(res.sheets.length - 1, (evalNum(which.value) || 1) - 1));
-      const tp = FAB.toolpaths(sheetEnts(k), { comp: 0.15, lead: 3 });
-      let cam = {};
-      try { cam = JSON.parse(localStorage.getItem('formacad.cam') || '{}').laser || {}; } catch { /* rien */ }
-      const g = FAB.gcode(FAB.toolpaths(sheetEnts(k), { comp: (cam.comp ?? 0.3) / 2, lead: cam.lead ?? 3 }), { process: 'laser', feed: cam.feed ?? 3000, on: cam.on || 'M3', off: cam.off || 'M5', pierce: cam.pierce ?? 0.3, name: `Tole ${k + 1}` });
-      void tp;
-      download(g.text, safeName(this.docName) + `_tole${k + 1}.nc`, 'text/plain');
-      this.toast(`G-code de la tôle ${k + 1} : ${fmt(g.length / 1000, 1)} m de coupe, ≈ ${fmt(g.minutes, 0)} min (réglages laser de « Programme CN »)`);
+      const pr = nproc.value;
+      let saved = {};
+      try { saved = JSON.parse(localStorage.getItem('formacad.cam') || '{}')[pr] || {}; } catch { /* rien */ }
+      const cam = { ...FAB.CAM_DEFAULTS[pr], ...saved };
+      const g = FAB.gcode(FAB.toolpaths(sheetEnts(k), { comp: cam.comp / 2, lead: cam.lead }), { ...cam, process: pr, name: `Tole ${k + 1}` });
+      download(g.text, safeName(this.docName) + `_tole${k + 1}_${pr}.nc`, 'text/plain');
+      this.toast(`G-code de la tôle ${k + 1} : ${fmt(g.length / 1000, 1)} m de coupe, ${g.pierces} amorçages, ≈ ${fmt(g.minutes, 0)} min (réglages de « Programme découpe »)${g.warnings.length ? ' – ' + g.warnings.join(' ; ') : ''}`, !!g.warnings.length);
     };
     const which = E('input', { type: 'text', value: '1', style: 'width:50px' });
+    const nproc = E('select', {}, ...[['laser', 'Laser'], ['plasma', 'Plasma'], ['oxy', 'Oxycoupage']].map(([k, l]) => E('option', { value: k }, l)));
     this.modal(E('div', {},
       E('h2', { html: icon('nest', 22) + 'Imbrication sur tôle' }),
       E('div', { class: 'cam-wrap' }, prev, E('div', { class: 'cam-opts' },
@@ -1855,7 +2127,7 @@ class App {
         stats,
         E('div', { class: 'note' }, 'Placement par rectangles englobants (rangement en bandes). Regroupez les pièces de même épaisseur et matière sur une même imbrication.'),
         E('button', { class: 'btn big primary', style: 'margin-top:10px', onclick: exportDxf, html: icon('export', 16) + 'Télécharger le DXF' }),
-        E('div', { class: 'field', style: 'margin-top:8px' }, E('label', {}, 'G-code laser de la tôle n°'), which, E('button', { class: 'btn', onclick: gcodeSheet }, '.nc')),
+        E('div', { class: 'field', style: 'margin-top:8px' }, E('label', {}, 'G-code de la tôle n°'), which, nproc, E('button', { class: 'btn', onclick: gcodeSheet }, '.nc')),
         E('button', { class: 'btn big', style: 'margin-top:6px', onclick: () => this.closeModal() }, 'Fermer')))));
     run();
   }
@@ -1873,14 +2145,15 @@ class App {
     $('#skdims')?.remove();
     this.skDimItems = [];
     if (this.mode !== 'sketch' || this.showSkDims === false) return;
-    const box = E('div', { id: 'skdims' });
     const ed = this.editor, ents = ed.entities;
+    // en cours de tracé, les cotes laissent passer les clics (accrochage aux coins proches)
+    const box = E('div', { id: 'skdims', class: ed.tool === 'select' ? '' : 'passive', title: ed.tool === 'select' ? '' : 'Outil Sélection (Échap) pour modifier les cotes' });
     const add = (pt, txt, onset, cur) => {
       const b = E('button', { class: 'skdim', title: 'Cliquez pour modifier' }, txt);
       b.addEventListener('pointerdown', (ev) => ev.stopPropagation());
       b.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        const inp = E('input', { type: 'text', value: fmtIn(cur), class: 'skdim-in' });
+        const inp = E('input', { type: 'text', inputmode: 'decimal', value: fmtIn(cur), class: 'skdim-in' });
         b.replaceWith(inp);
         inp.focus(); inp.select();
         let finished = false;
@@ -2043,6 +2316,7 @@ class App {
       it('Dupliquer', 'duplicate', () => this.duplicate());
       it('Répétition linéaire…', 'patlin', () => this.patternDialog('lin'));
       it('Répétition circulaire…', 'patcirc', () => this.patternDialog('circ'));
+      if (o.type !== 'sketch') it('Symétrie…', 'mirror', () => this.mirrorDialog());
       it(this.isolate ? 'Tout réafficher' : 'Isoler', 'eye', () => this.toggleIsolate());
       it('Masquer', 'eyeoff', () => { o.visible = false; this.commit(); this.refresh(); });
       if (solid) it('Poser au sol', 'ground', () => this.dropToGround());
@@ -2068,8 +2342,16 @@ class App {
     }
     document.body.append(m);
     const r = m.getBoundingClientRect();
-    m.style.left = Math.min(e.clientX, innerWidth - r.width - 8) + 'px';
-    m.style.top = Math.min(e.clientY, innerHeight - r.height - 8) + 'px';
+    if (this.isMobile()) {
+      // au doigt : menu centré en bas, insensible un instant (le doigt qui se lève ne doit rien déclencher)
+      m.style.left = Math.max(8, (innerWidth - r.width) / 2) + 'px';
+      m.style.top = Math.max(8, innerHeight - r.height - 90) + 'px';
+      m.style.pointerEvents = 'none';
+      setTimeout(() => { m.style.pointerEvents = ''; }, 450);
+    } else {
+      m.style.left = Math.max(8, Math.min(e.clientX, innerWidth - r.width - 8)) + 'px';
+      m.style.top = Math.max(8, Math.min(e.clientY, innerHeight - r.height - 8)) + 'px';
+    }
     this.menu = m;
     setTimeout(() => window.addEventListener('pointerdown', this._closer = (ev) => { if (!m.contains(ev.target)) this.closeMenu(); }), 0);
   }
@@ -2093,7 +2375,27 @@ class App {
       for (const g of this.ribbonDef()) for (const b of g.b) cmds.push({ label: b.label, group: `Esquisse › ${g.g}`, ic: b.ic, fn: b.fn, kw: b.title || '' });
     }
     this.mode = saveMode;
-    for (const [v, l] of [['iso', 'Vue isométrique'], ['front', 'Vue de face'], ['top', 'Vue de dessus'], ['right', 'Vue de droite']]) cmds.push({ label: l, group: 'Affichage', ic: v, fn: () => this.setStdView(v) });
+    // synonymes du métier pour retrouver une commande avec ses mots
+    const SYN = {
+      'Perçage': 'trou percer taraudage tarauder lamage fraisure', 'Distance': 'mesurer mesure cote', 'Plan 2D (DXF / PDF)': 'mise en plan dessin cartouche',
+      'Programme découpe': 'gcode cnc laser plasma oxycoupage', 'Programme fraisage': 'gcode cnc usinage contournage', 'Imbrication': 'nesting placement tole',
+      'Calculateurs': 'calcul', 'Développé (DXF)': 'mise a plat flan', 'Thème clair / sombre': 'mode nuit sombre', 'Cordon de soudure': 'souder',
+      'Soustraire': 'booleen enlever', 'Enregistrer projet': 'sauver sauvegarder fcad', 'Raccourcis': 'aide clavier touches', 'Pas à pas': 'tutoriel guide aide apprendre', 'Unir': 'booleen fusionner', 'Nouvelle esquisse': 'dessiner profil 2d', 'Contact face / face': 'contrainte assemblage plaquer',
+    };
+    for (const c of cmds) if (SYN[c.label]) c.kw += ' ' + SYN[c.label];
+    if (this.mode === 'normal') {
+      cmds.push({ label: 'Congé / chanfrein', group: 'Créer › Arêtes', ic: 'filletc', kw: 'arrondi rayon arete', fn: () => {
+        const o = this.selObjs()[0];
+        const sk = o?.type === 'sketch' ? o : o?.params?.sketch && this.model.get(o.params.sketch);
+        if (o && (o.type === 'box' || o.type === 'extrude')) { if (this.isMobile() && !document.body.classList.contains('sheet-props')) this.setSheet('props'); this.toast(o.type === 'box' ? 'Réglez « Congé des arêtes » dans les propriétés' : 'Réglez « Arêtes haut / bas » dans les propriétés'); }
+        else if (sk) { this.enterSketch(sk); this.editor.setTool('fillet'); }
+        else this.toast('Congé : dans une esquisse (outil Congé, touche G), ou propriété « Congé des arêtes » d\'un bloc / « Arêtes haut / bas » d\'une extrusion');
+      } });
+    }
+    for (const [l, ic, fn, kw] of [['Nouveau projet', 'new', () => this.newProject(), 'vide effacer'], ['Ouvrir un projet', 'open', () => this.openFile('.fcad,.json'), 'charger fichier fcad'],
+      ['Annuler', 'undo', () => this.undo(), 'ctrl+z retour'], ['Rétablir', 'redo', () => this.redo(), 'ctrl+y refaire'],
+      ['Tout afficher', 'fit', () => this.fitView(), 'zoom cadrer recentrer']]) cmds.push({ label: l, group: 'Projet', ic, fn, kw });
+    for (const [v, l] of [['iso', 'Vue isométrique'], ['front', 'Vue de face'], ['top', 'Vue de dessus'], ['right', 'Vue de droite']]) cmds.push({ label: l, group: 'Affichage', ic: v, fn: () => this.setStdView(v), kw: 'vue camera' });
     if (this.selection.length) for (const m of Object.keys(MATERIALS)) cmds.push({ label: 'Matériau : ' + m, group: 'Sélection', ic: 'layers', fn: () => { for (const o of this.selObjs()) { o.material = m; o.color = null; } this.commit(); this.refresh(); } });
     for (const f of LIBRARY) for (const sz of Object.keys(f.sizes)) cmds.push({ label: `${f.name} ${sz}`, group: `Catalogue › ${f.std}`, ic: FAMILY_ICON(f), fn: () => this.placePart(f, sz), kw: f.cat });
     return cmds;
@@ -2103,10 +2405,11 @@ class App {
     if (this.palette) return;
     this.closeMenu();
     const cmds = this.commandList();
-    const norm = (t) => t.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+    const norm = (t) => t.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[-'’]/g, '');
     const idx = cmds.map((c) => norm(`${c.label} ${c.group} ${c.kw}`));
     const labs = cmds.map((c) => norm(c.label));
-    const input = E('input', { type: 'text', placeholder: 'Que voulez-vous faire ? (ex. : coude, bride DN100, percer, développé, M8…)' });
+    const kws = cmds.map((c) => norm(`${c.label} ${c.kw}`));
+    const input = E('input', { type: 'search', placeholder: 'Que voulez-vous faire ? (ex. : coude, bride DN100, percer, développé, M8…)', 'aria-label': 'Rechercher une commande', autocomplete: 'off', enterkeyhint: 'go' });
     const list = E('div', { class: 'pal-list' });
     const wrap = E('div', { id: 'palette' }, E('div', { class: 'pal-box' }, input, list));
     let shown = [], sel = 0;
@@ -2121,6 +2424,7 @@ class App {
         const lab = labs[i];
         let sc = 0;
         if (lab === q) sc = 100; else if (lab.startsWith(q)) sc = 60; else if (terms.every((t) => lab.includes(t))) sc = 40;
+        else if (terms.every((t) => kws[i].includes(t))) sc = 10;
         if (cmds[i].group.startsWith('Catalogue')) sc -= 5;
         scored.push([sc, i]);
       }
@@ -2185,8 +2489,14 @@ class App {
         inp = E('input', { type: 'text', value: o.params[f.k], 'data-k': 'hud.' + f.k, style: 'width:120px', onchange: () => apply(inp.value) });
       } else {
         inp = E('input', { type: 'text', inputmode: 'decimal', value: fmtIn(o.params[f.k] ?? 0), 'data-k': 'hud.' + f.k });
-        inp.addEventListener('change', () => { const v = evalNum(inp.value); if (v == null || v < 0) { inp.value = fmtIn(o.params[f.k]); return; } apply(v); });
-        inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); const v = Math.max(0, (evalNum(inp.value) ?? 0) + (e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 10 : 1)); inp.value = fmtIn(v); apply(v); } });
+        const bd = BASIC[o.type]?.params.find((x) => x.k === f.k);
+        inp.addEventListener('change', () => {
+          const v = evalNum(inp.value);
+          const bad = v == null ? 'Valeur invalide' : bd ? this.basicParamError(o, bd, v) : v < 0 ? 'La valeur ne peut pas être négative' : null;
+          if (bad) { inp.value = fmtIn(o.params[f.k]); this.toast(bad, true); return; }
+          apply(v);
+        });
+        inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); const v = Math.max(bd?.min ?? 0, (evalNum(inp.value) ?? 0) + (e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 10 : 1)); if (bd && this.basicParamError(o, bd, v)) return; inp.value = fmtIn(v); apply(v); } });
       }
       row.append(E('label', {}, E('span', {}, f.label + (f.unit ? ` (${f.unit})` : '')), inp));
     }
@@ -2330,7 +2640,7 @@ class App {
       if (o.type === 'weld') { name = `Cordon de soudure a${o.params.a}`; mat = 'Soudure'; L = o.params.L; }
       key = name + '|' + mat;
       let mass = 0;
-      try { mass = (Model.volume(this.model.finalGeometry(o).geom) / 1000) * (MATERIALS[o.material]?.density || 7.85); } catch { /* rien */ }
+      try { mass = (this.model.objectVolume(o) / 1000) * (MATERIALS[o.material]?.density || 7.85); } catch { /* rien */ }
       const r = rows.get(key) || { name, mat, qty: 0, mass, L: 0, objs: [] };
       r.qty++; r.L += L; r.objs.push(o);
       rows.set(key, r);
@@ -2422,40 +2732,70 @@ class App {
     const tabs = [['fit', 'Ajustements ISO'], ['cut', 'Usinage'], ['beam', 'Poutre (RDM)'], ['joint', 'Boulons / soudure'], ['trans', 'Transmission'], ['bearing', 'Roulements / ressorts'], ['fluid', 'Vérins / hydraulique'], ['bend', 'Pliage'], ['mass', 'Masse'], ['thread', 'Perçage / taraudage']];
     const head = E('div', { class: 'calc-tabs' }, ...tabs.map(([k, l]) => E('button', { class: k === tab ? 'on' : '', onclick: () => this.calcDialog(k) }, l)));
     const sel = (opts, v) => E('select', {}, ...opts.map((o) => E('option', { value: o, selected: o === v }, o)));
-    const um = (v) => (Math.abs(v) < 1e-9 ? '0' : (v > 0 ? '+' : '') + fmt(v, 1)) + ' µm';
+    const um = (v) => (Math.abs(v) < 1e-9 ? '0' : (v > 0 ? '+' : '−') + fmt(Math.abs(v), 1)) + ' µm';
+    const note = (html) => E('div', { class: 'note', html });
+    // lecture contrôlée d'un champ : lève une erreur lisible (affichée à la place du résultat) au lieu de NaN
+    const val = (inp, name, { min = -Infinity, gt = false, max = Infinity, int = false } = {}) => {
+      const x = evalNum(inp.value);
+      let err = null;
+      if (x == null) err = 'saisissez un nombre';
+      else if (int && !Number.isInteger(x)) err = 'saisissez un nombre entier';
+      else if (gt ? !(x > min) : !(x >= min)) err = min === 0 ? (gt ? 'doit être supérieur à 0' : 'ne peut pas être négatif') : `doit être ${gt ? 'supérieur à' : 'au moins'} ${fmt(min, 3)}`;
+      else if (x > max) err = `doit être au plus ${fmt(max, 3)}`;
+      inp.classList.toggle('bad', !!err);
+      if (err) throw new Error(`${name} : ${err}.`);
+      return x;
+    };
+    const pos = (inp, name, o = {}) => val(inp, name, { min: 0, gt: true, ...o });
+    const nn = (inp, name, o = {}) => val(inp, name, { min: 0, ...o });
+    const fail = (msg) => { throw new Error(msg); };
+    // exécute un calcul et affiche l'erreur dans la zone de résultat
+    const safe = (target, fn) => () => {
+      try { fn(); } catch (e) {
+        if (!(e instanceof Error) || !e.message) throw e;
+        target.innerHTML = `<div class="errbox">${esc(e.message)}</div>`;
+      }
+    };
+    const on = (inputs, fn) => { for (const i of inputs) { i.addEventListener('input', fn); i.addEventListener('change', fn); } };
     if (tab === 'fit') {
       const D = num(25), H = sel(HOLES, 'H7'), S = sel(SHAFTS, 'g6');
-      const calc = () => {
-        const d = evalNum(D.value);
-        const r = d && fit(d, H.value, S.value);
-        if (!r) { out.innerHTML = '<div class="errbox">Diamètre hors plage (1 à 500 mm) ou combinaison non disponible.</div>'; return; }
-        const mm = (v) => fmt(d + v / 1000, 3);
-        out.innerHTML = `<table class="tbl"><tr><th></th><th>Écart sup.</th><th>Écart inf.</th><th>Maxi</th><th>Mini</th></tr>
-          <tr><td>Alésage Ø${fmt(d)} ${H.value}</td><td>${um(r.H.up)}</td><td>${um(r.H.low)}</td><td>${mm(r.H.up)}</td><td>${mm(r.H.low)}</td></tr>
-          <tr><td>Arbre Ø${fmt(d)} ${S.value}</td><td>${um(r.S.up)}</td><td>${um(r.S.low)}</td><td>${mm(r.S.up)}</td><td>${mm(r.S.low)}</td></tr></table>
-          <p><b>${r.type}</b> — ${r.jmin >= 0 ? `jeu de ${fmt(r.jmin, 1)} à ${fmt(r.jmax, 1)} µm` : r.jmax <= 0 ? `serrage de ${fmt(-r.jmax, 1)} à ${fmt(-r.jmin, 1)} µm` : `de ${fmt(-r.jmin, 1)} µm de serrage à ${fmt(r.jmax, 1)} µm de jeu`}</p>`;
-      };
-      for (const i of [D, H, S]) i.addEventListener('input', calc), i.addEventListener('change', calc);
+      const calc = safe(out, () => {
+        const d = pos(D, 'Diamètre nominal', { max: 500 });
+        const r = fit(d, H.value, S.value) || fail('Combinaison non disponible.');
+        const mm = (v) => (d + v / 1000).toLocaleString('fr-FR', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+        const ra = d <= 3 ? 'jusqu\'à 3' : `de ${[0, 3, 6, 10, 18, 30, 50, 80, 120, 180, 250, 315, 400].find((x, i, a) => d > x && (i === a.length - 1 || d <= a[i + 1]))} à ${[3, 6, 10, 18, 30, 50, 80, 120, 180, 250, 315, 400, 500].find((x) => d <= x)}`;
+        out.innerHTML = `<table class="tbl"><tr><th></th><th>Écart sup.</th><th>Écart inf.</th><th>Tolérance</th><th>Maxi (mm)</th><th>Mini (mm)</th></tr>
+          <tr><td>Alésage Ø${fmt(d, 3)} ${H.value}</td><td>${um(r.H.up)}</td><td>${um(r.H.low)}</td><td>${fmt(r.H.up - r.H.low, 1)} µm</td><td>${mm(r.H.up)}</td><td>${mm(r.H.low)}</td></tr>
+          <tr><td>Arbre Ø${fmt(d, 3)} ${S.value}</td><td>${um(r.S.up)}</td><td>${um(r.S.low)}</td><td>${fmt(r.S.up - r.S.low, 1)} µm</td><td>${mm(r.S.up)}</td><td>${mm(r.S.low)}</td></tr></table>
+          <p><b>${r.type}</b> — ${r.jmin >= 0 ? `jeu de ${fmt(r.jmin, 1)} à ${fmt(r.jmax, 1)} µm` : r.jmax <= 0 ? `serrage de ${fmt(-r.jmax, 1)} à ${fmt(-r.jmin, 1)} µm` : `de ${fmt(-r.jmin, 1)} µm de serrage à ${fmt(r.jmax, 1)} µm de jeu`}</p>
+          <div class="note">ISO 286-2, tranche de diamètres ${ra} mm. Jeu maxi = ES − ei ; jeu mini = EI − es (une valeur négative est un serrage).</div>`;
+      });
+      on([D, H, S], calc);
       body.append(F('Diamètre nominal', D, 'mm'), F('Alésage', H), F('Arbre', S),
         E('div', { class: 'chips' }, ...COMMON_FITS.map(([h, s, t]) => E('button', { class: 'chip', title: t, onclick: () => { H.value = h; S.value = s; calc(); } }, `${h}/${s}`))),
         E('div', { class: 'note' }, ...COMMON_FITS.map(([h, s, t]) => E('div', {}, E('b', {}, `${h}/${s}`), ' : ' + t))));
       calc();
     } else if (tab === 'bend') {
       const a = num(50), b = num(30), A = num(90), e = num(2), Ri = num(2), K = num(0.33);
-      const calc = () => {
-        const r = bend({ a: evalNum(a.value) || 0, b: evalNum(b.value) || 0, A: evalNum(A.value) || 90, e: evalNum(e.value) || 1, Ri: evalNum(Ri.value) || 0, K: evalNum(K.value) ?? 0.33 });
-        out.innerHTML = `<table class="tbl"><tr><td>Longueur développée</td><td><b>${fmt(r.L, 2)} mm</b></td></tr><tr><td>Longueur d'arc (BA)</td><td>${fmt(r.ba, 2)} mm</td></tr><tr><td>Retrait extérieur (SB)</td><td>${fmt(r.sb, 2)} mm</td></tr><tr><td>Déduction de pli (BD)</td><td>${fmt(r.bd, 2)} mm</td></tr></table>`;
-      };
-      for (const i of [a, b, A, e, Ri, K]) i.addEventListener('input', calc);
+      const calc = safe(out, () => {
+        const r = bend({ a: pos(a, 'Aile 1'), b: pos(b, 'Aile 2'), A: pos(A, 'Angle de pliage', { max: 179 }), e: pos(e, 'Épaisseur'), Ri: nn(Ri, 'Rayon intérieur'), K: nn(K, 'Facteur K', { max: 0.5 }) });
+        if (r.sb > Math.min(evalNum(a.value), evalNum(b.value))) fail(`Aile trop courte : chaque aile doit dépasser le retrait extérieur (${fmt(r.sb, 2)} mm).`);
+        out.innerHTML = `<table class="tbl"><tr><td>Longueur développée</td><td><b>${fmt(r.L, 2)} mm</b></td></tr><tr><td>Longueur d'arc (BA)</td><td>${fmt(r.ba, 2)} mm</td></tr><tr><td>Retrait extérieur (SB)</td><td>${fmt(r.sb, 2)} mm</td></tr><tr><td>Déduction de pli (BD)</td><td>${fmt(r.bd, 2)} mm</td></tr></table>
+          <div class="note">BA = A × π/180 × (Ri + K·e) ; SB = (Ri + e) × tan(A/2) ; L = a + b − 2·SB + BA.</div>`;
+      });
+      on([a, b, A, e, Ri, K], calc);
       body.append(F('Aile 1 (cote extérieure)', a, 'mm'), F('Aile 2 (cote extérieure)', b, 'mm'), F('Angle de pliage', A, '°'), F('Épaisseur', e, 'mm'), F('Rayon intérieur', Ri, 'mm'), F('Facteur K', K),
-        E('div', { class: 'note' }, 'Facteur K usuel : 0,33 en pliage en V acier (Ri ≈ e), 0,4 à 0,45 pour Ri ≈ 2e, 0,5 pour les grands rayons. Pour plusieurs plis, utilisez « Tôle pliée » (onglet Chaudronnerie).'));
+        E('div', { class: 'note' }, 'Angle de pliage = angle dont la tôle tourne (90° pour une équerre, 0° = tôle plate). Facteur K usuel : 0,33 en pliage en V acier (Ri ≈ e), 0,4 à 0,45 pour Ri ≈ 2e, 0,5 pour les grands rayons. Pour plusieurs plis, utilisez « Tôle pliée » (onglet Chaudronnerie).'));
       calc();
     } else if (tab === 'mass') {
       const shapes = ['Tôle / plat (L × l × e)', 'Tube rond (De × e × L)', 'Rond plein (D × L)', 'Tube carré (a × e × L)', 'Carré plein (a × L)'];
       const sh = sel(shapes, shapes[0]), mat = sel(Object.keys(MATERIALS), 'Acier');
       const x = num(1000), y = num(500), z = num(3);
-      const calc = () => {
-        const X = evalNum(x.value) || 0, Y = evalNum(y.value) || 0, Zz = evalNum(z.value) || 0, i = shapes.indexOf(sh.value);
+      const labels = () => [['Longueur L', 'Largeur l', 'Épaisseur e'], ['Ø extérieur', 'Épaisseur', 'Longueur'], ['Diamètre', 'Longueur', '—'], ['Côté a', 'Épaisseur', 'Longueur'], ['Côté a', 'Longueur', '—']][shapes.indexOf(sh.value)];
+      const calc = safe(out, () => {
+        const l = labels(), i = shapes.indexOf(sh.value);
+        const X = pos(x, l[0]), Y = pos(y, l[1]), Zz = l[2] === '—' ? 0 : pos(z, l[2]);
+        if ((i === 1 || i === 3) && 2 * Y >= X) fail(`Épaisseur trop forte : elle doit être inférieure à la moitié de ${i === 1 ? 'l\'Ø extérieur' : 'du côté'} (${fmt(X / 2, 2)} mm).`);
         let A = 0, Lm = 0; // section mm² et longueur
         if (i === 0) { A = Y * Zz; Lm = X; }
         if (i === 1) { A = Math.PI / 4 * (X * X - (X - 2 * Y) ** 2); Lm = Zz; }
@@ -2464,33 +2804,34 @@ class App {
         if (i === 4) { A = X * X; Lm = Y; }
         const rho = MATERIALS[mat.value].density;
         const kgm = A * rho / 1000;
-        out.innerHTML = `<table class="tbl"><tr><td>Masse</td><td><b>${fmt(kgm * Lm / 1000, 3)} kg</b></td></tr><tr><td>Masse linéique</td><td>${fmt(kgm, 3)} kg/m</td></tr>${i === 0 ? `<tr><td>Masse surfacique</td><td>${fmt(Zz * rho, 2)} kg/m²</td></tr>` : ''}</table>`;
-      };
-      const labels = () => { const i = shapes.indexOf(sh.value); return [['Longueur L', 'Largeur l', 'Épaisseur e'], ['Ø extérieur', 'Épaisseur', 'Longueur'], ['Diamètre', 'Longueur', '—'], ['Côté a', 'Épaisseur', 'Longueur'], ['Côté a', 'Longueur', '—']][i]; };
+        out.innerHTML = `<table class="tbl"><tr><td>Masse</td><td><b>${fmt(kgm * Lm / 1000, 3)} kg</b></td></tr><tr><td>Masse linéique</td><td>${fmt(kgm, 3)} kg/m</td></tr>${i === 0 ? `<tr><td>Masse surfacique</td><td>${fmt(Zz * rho, 2)} kg/m²</td></tr>` : ''}<tr><td>Section</td><td>${fmt(A, 1)} mm²</td></tr></table>
+          <div class="note">Masse = section × longueur × masse volumique (${fmt(rho, 3)} g/cm³)${i === 3 ? ' ; tube carré à angles vifs (les rayons d\'angle réels réduisent légèrement la masse)' : ''}.</div>`;
+      });
       const fx = F('', x, 'mm'), fy = F('', y, 'mm'), fz = F('', z, 'mm');
-      const relabel = () => { const l = labels(); fx.firstChild.textContent = l[0]; fy.firstChild.textContent = l[1]; fz.firstChild.textContent = l[2]; fz.style.display = l[2] === '—' ? 'none' : ''; calc(); };
-      for (const i of [x, y, z]) i.addEventListener('input', calc);
-      sh.addEventListener('change', relabel); mat.addEventListener('change', calc);
+      const relabel = () => { const l = labels(); fx.firstChild.textContent = l[0]; fy.firstChild.textContent = l[1]; fz.firstChild.textContent = l[2]; fz.style.display = l[2] === '—' ? 'none' : ''; z.classList.remove('bad'); calc(); };
+      on([x, y, z, mat], calc);
+      sh.addEventListener('change', relabel);
       body.append(F('Forme', sh), F('Matériau', mat), fx, fy, fz);
       relabel();
     } else if (tab === 'cut') {
       const op = sel(['Fraisage', 'Perçage', 'Tournage'], 'Fraisage'), mat = sel(Object.keys(CUT_MATERIALS), 'Acier doux (S235, C35)'), tool = sel(['Carbure', 'Acier rapide (HSS)'], 'Carbure');
       const D = num(10), z = num(3), f = num(0.15);
-      const calc = () => {
-        const m = CUT_MATERIALS[mat.value], d = evalNum(D.value) || 1, carb = tool.value === 'Carbure';
+      const fD_ = F('Ø de l\'outil', D, 'mm'), fz_ = F('Nombre de dents', z), ff_ = F('Avance par tour', f, 'mm/tr');
+      const calc = safe(out, () => {
+        fz_.style.display = op.value === 'Fraisage' ? '' : 'none'; ff_.style.display = op.value === 'Tournage' ? '' : 'none';
+        fD_.firstChild.textContent = op.value === 'Tournage' ? 'Ø de la pièce' : 'Ø de l\'outil';
+        const m = CUT_MATERIALS[mat.value], carb = tool.value === 'Carbure';
+        const d = pos(D, fD_.firstChild.textContent);
         let vc = op.value === 'Tournage' ? (carb ? m.turn : m.hss * 1.2) : carb ? m.carb : m.hss;
         if (op.value === 'Perçage') vc *= 0.7;
         const N = (1000 * vc) / (Math.PI * d);
-        let vf, extra;
-        if (op.value === 'Fraisage') { const fz = fzFor(d, mat.value); vf = fz * (evalNum(z.value) || 1) * N; extra = `<tr><td>Avance par dent fz</td><td>${fmt(fz, 3)} mm/dent</td></tr>`; }
-        else if (op.value === 'Perçage') { const fr = Math.max(0.03, d * 0.015 * (/Aluminium|Plastiques/.test(mat.value) ? 1.5 : 1)); vf = fr * N; extra = `<tr><td>Avance par tour</td><td>${fmt(fr, 3)} mm/tr</td></tr>`; }
-        else { const fr = evalNum(f.value) || 0.1; vf = fr * N; extra = `<tr><td>Avance par tour</td><td>${fmt(fr, 3)} mm/tr</td></tr>`; }
-        out.innerHTML = `<table class="tbl"><tr><td>Vitesse de coupe Vc</td><td>${fmt(vc, 0)} m/min</td></tr><tr><td><b>Vitesse de rotation N</b></td><td><b>${fmt(N, 0)} tr/min</b></td></tr>${extra}<tr><td><b>Vitesse d'avance Vf</b></td><td><b>${fmt(vf, 0)} mm/min</b></td></tr></table><div class="note">Valeurs de départ indicatives (outil revêtu, arrosage). Ajustez selon le fabricant d'outil, la rigidité de la machine et l'état de surface visé.</div>`;
-        fz_.style.display = op.value === 'Fraisage' ? '' : 'none'; ff_.style.display = op.value === 'Tournage' ? '' : 'none';
-        fD_.firstChild.textContent = op.value === 'Tournage' ? 'Ø de la pièce' : 'Ø de l\'outil';
-      };
-      const fD_ = F('Ø de l\'outil', D, 'mm'), fz_ = F('Nombre de dents', z), ff_ = F('Avance par tour', f, 'mm/tr');
-      for (const i of [op, mat, tool, D, z, f]) { i.addEventListener('input', calc); i.addEventListener('change', calc); }
+        let vf, extra, formula;
+        if (op.value === 'Fraisage') { const nz = pos(z, 'Nombre de dents', { int: true }); const fz = fzFor(d, mat.value); vf = fz * nz * N; extra = `<tr><td>Avance par dent fz</td><td>${fmt(fz, 3)} mm/dent</td></tr>`; formula = 'Vf = fz × z × N'; }
+        else if (op.value === 'Perçage') { const fr = Math.max(0.03, d * 0.015 * (/Aluminium|Plastiques/.test(mat.value) ? 1.5 : 1)); vf = fr * N; extra = `<tr><td>Avance par tour</td><td>${fmt(fr, 3)} mm/tr</td></tr>`; formula = 'Vf = f × N'; }
+        else { const fr = pos(f, 'Avance par tour'); vf = fr * N; extra = `<tr><td>Avance par tour</td><td>${fmt(fr, 3)} mm/tr</td></tr>`; formula = 'Vf = f × N'; }
+        out.innerHTML = `<table class="tbl"><tr><td>Vitesse de coupe Vc</td><td>${fmt(vc, 0)} m/min</td></tr><tr><td><b>Vitesse de rotation N</b></td><td><b>${fmt(N, 0)} tr/min</b></td></tr>${extra}<tr><td><b>Vitesse d'avance Vf</b></td><td><b>${fmt(vf, 0)} mm/min</b></td></tr></table><div class="note">N = 1000 × Vc / (π × D) ; ${formula}. Valeurs de départ indicatives (outil revêtu, arrosage). Ajustez selon le fabricant d'outil, la rigidité de la machine et l'état de surface visé.</div>`;
+      });
+      on([op, mat, tool, D, z, f], calc);
       body.append(F('Opération', op), F('Matière usinée', mat), F('Outil', tool), fD_, fz_, ff_);
       calc();
     } else if (tab === 'beam') {
@@ -2499,14 +2840,17 @@ class App {
       const mat = sel(Object.keys(STEELS), 'Acier S235'), cas = sel(Object.keys(BEAM_CASES), Object.keys(BEAM_CASES)[0]);
       const L = num(3000), Fk = num(5), q = num(0), lim = sel(['L/200', 'L/300', 'L/500'], 'L/300');
       const pp = E('input', { type: 'checkbox', checked: true });
+      const FORM = { 'Sur 2 appuis – charge au centre': 'M = F·L/4 + q·L²/8 ; f = F·L³/(48·E·I) + 5·q·L⁴/(384·E·I)', 'Console (encastrée) – charge en bout': 'M = F·L + q·L²/2 ; f = F·L³/(3·E·I) + q·L⁴/(8·E·I)', 'Bi-encastrée – charge au centre': 'M = F·L/8 + q·L²/12 ; f = F·L³/(192·E·I) + q·L⁴/(384·E·I)' };
       const fillSizes = () => { const f = fams.find((x) => x.name === fam.value); size.innerHTML = ''; for (const k of Object.keys(f.sizes)) size.append(E('option', { value: k, selected: k === f.defSize }, k)); };
-      const calc = () => {
+      const calc = safe(out, () => {
+        const Lm = pos(L, 'Portée L'), F_ = nn(Fk, 'Charge ponctuelle F') * 1000, q0 = nn(q, 'Charge répartie q');
         const f = fams.find((x) => x.name === fam.value);
         const g = this.model.baseGeometry({ type: 'part', params: { ...partDefaults(f, size.value), L: 10, axis: 'Z' } });
         const s = sectionProps(g, 10), M_ = STEELS[mat.value];
         const strong = axis.value.startsWith('Fort');
         const I = strong ? s.Ix : s.Iy, v = strong ? s.vy : s.vx, W = I / v;
-        const Lm = evalNum(L.value) || 1, F_ = (evalNum(Fk.value) || 0) * 1000, qn = (evalNum(q.value) || 0) + (pp.checked ? (s.A * M_.rho * 9.81) / 1e6 : 0); // N/mm
+        if (!(I > 0 && W > 0)) fail('Section du profilé non calculable.');
+        const qn = q0 + (pp.checked ? (s.A * M_.rho * 9.81) / 1e6 : 0); // N/mm = kN/m
         const c = BEAM_CASES[cas.value];
         const M = c.M(F_, qn, Lm), fl = c.f(F_, qn, Lm, M_.E * I), sig = M / W;
         const flim = Lm / +lim.value.split('/')[1];
@@ -2517,10 +2861,10 @@ class App {
           <tr><td>Moment maxi</td><td>${fmt(M / 1e6, 2)} kN·m</td><td>Charge répartie totale</td><td>${fmt(qn, 3)} kN/m</td></tr>
           <tr><td><b>Contrainte maxi</b></td><td><b>${fmt(sig, 1)} MPa</b> / fy ${M_.fy}</td><td>${okS ? '✅' : '❌'} Taux</td><td><b>${fmt((100 * sig) / M_.fy, 0)} %</b></td></tr>
           <tr><td><b>Flèche maxi</b></td><td><b>${fmt(fl, 2)} mm</b></td><td>${okF ? '✅' : '❌'} Limite ${lim.value}</td><td>${fmt(flim, 1)} mm</td></tr></table>
-          <div class="note">Vérification élastique simplifiée (sans déversement, flambement, ni coefficients de pondération). Section calculée sur la géométrie du profilé. Pour un ouvrage, faites valider par un bureau d'études.</div>`;
-      };
+          <div class="note">${FORM[cas.value] || ''} ; σ = M / W (q répartie sur toute la portée, E = ${fmt(M_.E, 0)} MPa).<br>Vérification élastique simplifiée (sans déversement, flambement, ni coefficients de pondération). Section calculée sur la géométrie du profilé. Pour un ouvrage, faites valider par un bureau d'études.</div>`;
+      });
       fam.addEventListener('change', () => { fillSizes(); calc(); });
-      for (const i of [size, axis, mat, cas, L, Fk, q, lim, pp]) { i.addEventListener('input', calc); i.addEventListener('change', calc); }
+      on([size, axis, mat, cas, L, Fk, q, lim, pp], calc);
       fillSizes();
       body.append(F('Profilé', fam), F('Taille', size), F('Axe de flexion', axis), F('Matériau', mat), F('Cas de charge', cas), F('Portée L', L, 'mm'), F('Charge ponctuelle F', Fk, 'kN'), F('Charge répartie q', q, 'kN/m'), F('Poids propre inclus', pp), F('Flèche admissible', lim));
       calc();
@@ -2528,75 +2872,149 @@ class App {
       const size = sel(Object.keys(BOLT_AS), 'M12'), cls = sel(Object.keys(BOLT_CLASSES), '8.8'), n = num(4), pl = sel(['1', '2'], '1'), V = num(40), N = num(0);
       const st = sel(Object.keys(STEELS).filter((k) => k.startsWith('Acier')), 'Acier S235'), a = num(4), Lw = num(100), Fw = num(50);
       const res1 = E('div'), res2 = E('div');
-      const calc = () => {
-        const b = boltCheck({ size: size.value, cls: cls.value, n: Math.max(1, evalNum(n.value) || 1), planes: +pl.value, V: evalNum(V.value) || 0, N: evalNum(N.value) || 0 });
-        res1.innerHTML = `<table class="tbl"><tr><td>Résistance au cisaillement / boulon</td><td>${fmt(b.FvRd, 1)} kN</td><td>Effort par boulon</td><td>${fmt(b.Fv, 1)} kN</td></tr><tr><td>Résistance à la traction / boulon</td><td>${fmt(b.FtRd, 1)} kN</td><td>Effort par boulon</td><td>${fmt(b.Ft, 1)} kN</td></tr><tr><td><b>Taux d'utilisation</b></td><td colspan="3"><b>${b.ratio <= 1 && b.ratioT <= 1 ? '✅' : '❌'} ${fmt(b.ratio * 100, 0)} %</b> (cisaillement + traction combinés)</td></tr></table>`;
-        const w = weldCheck({ steel: st.value, a: evalNum(a.value) || 1, L: evalNum(Lw.value) || 1, F: evalNum(Fw.value) || 0 });
-        res2.innerHTML = `<table class="tbl"><tr><td>Résistance du cordon</td><td>${fmt(w.fvw, 0)} MPa</td><td>Effort admissible</td><td>${fmt(w.FwRd, 1)} kN</td></tr><tr><td><b>Taux d'utilisation</b></td><td colspan="3"><b>${w.ratio <= 1 ? '✅' : '❌'} ${fmt(w.ratio * 100, 0)} %</b></td></tr></table>`;
-      };
-      for (const i of [size, cls, n, pl, V, N, st, a, Lw, Fw]) { i.addEventListener('input', calc); i.addEventListener('change', calc); }
+      const ok = (r) => (r <= 1 ? '✅' : '❌');
+      const calc1 = safe(res1, () => {
+        const b = boltCheck({ size: size.value, cls: cls.value, n: pos(n, 'Nombre de boulons', { int: true }), planes: +pl.value, V: nn(V, 'Effort tranchant'), N: nn(N, 'Effort de traction') });
+        const c = BOLT_CLASSES[cls.value];
+        const tot = Math.max(b.ratio, b.ratioT);
+        res1.innerHTML = `<table class="tbl"><tr><td>Résistance au cisaillement / boulon F<sub>v,Rd</sub></td><td>${fmt(b.FvRd, 1)} kN</td><td>Effort par boulon</td><td>${fmt(b.Fv, 1)} kN</td></tr><tr><td>Résistance à la traction / boulon F<sub>t,Rd</sub></td><td>${fmt(b.FtRd, 1)} kN</td><td>Effort par boulon</td><td>${fmt(b.Ft, 1)} kN</td></tr>
+          <tr><td>Traction seule F<sub>t</sub>/F<sub>t,Rd</sub></td><td colspan="3">${ok(b.ratioT)} ${fmt(b.ratioT * 100, 0)} %</td></tr>
+          <tr><td>Interaction F<sub>v</sub>/F<sub>v,Rd</sub> + F<sub>t</sub>/(1,4·F<sub>t,Rd</sub>)</td><td colspan="3">${ok(b.ratio)} ${fmt(b.ratio * 100, 0)} %</td></tr>
+          <tr><td><b>Taux d'utilisation</b></td><td colspan="3"><b>${ok(tot)} ${fmt(tot * 100, 0)} %</b></td></tr></table>
+          <div class="note">F<sub>v,Rd</sub> = α<sub>v</sub> × f<sub>ub</sub> × A<sub>s</sub> / γ<sub>M2</sub> × plans (α<sub>v</sub> = ${fmt(c.av, 1)}, f<sub>ub</sub> = ${c.fub} MPa, A<sub>s</sub> = ${fmt(BOLT_AS[size.value], 1)} mm², plan de cisaillement dans le filetage) ; F<sub>t,Rd</sub> = 0,9 × f<sub>ub</sub> × A<sub>s</sub> / γ<sub>M2</sub>.</div>`;
+      });
+      const calc2 = safe(res2, () => {
+        const av = pos(a, 'Gorge a'), Lv = pos(Lw, 'Longueur utile');
+        const w = weldCheck({ steel: st.value, a: av, L: Lv, F: nn(Fw, 'Effort') });
+        const warn = [];
+        if (av < 3) warn.push('gorge a inférieure à 3 mm (minimum EN 1993-1-8 § 4.5.2)');
+        if (Lv < Math.max(30, 6 * av)) warn.push(`longueur utile inférieure à max(30 mm ; 6·a = ${fmt(6 * av, 0)} mm) : le cordon ne peut pas être compté comme porteur`);
+        res2.innerHTML = `<table class="tbl"><tr><td>Résistance du cordon f<sub>vw,d</sub></td><td>${fmt(w.fvw, 0)} MPa</td><td>Effort admissible</td><td>${fmt(w.FwRd, 1)} kN</td></tr><tr><td><b>Taux d'utilisation</b></td><td colspan="3"><b>${ok(w.ratio) && !warn.length ? ok(w.ratio) : '❌'} ${fmt(w.ratio * 100, 0)} %</b></td></tr></table>
+          ${warn.length ? `<div class="errbox">⚠ ${warn.join(' ; ')}.</div>` : ''}
+          <div class="note">f<sub>vw,d</sub> = f<sub>u</sub> / (√3 × β<sub>w</sub> × γ<sub>M2</sub>) avec f<sub>u</sub> = ${STEELS[st.value].fu} MPa, β<sub>w</sub> = ${fmt(STEELS[st.value].bw, 2)} ; F<sub>w,Rd</sub> = f<sub>vw,d</sub> × a × L.</div>`;
+      });
+      on([size, cls, n, pl, V, N], calc1); on([st, a, Lw, Fw], calc2);
       body.append(E('h4', {}, 'Assemblage boulonné (cisaillement / traction)'), F('Diamètre', size), F('Classe', cls), F('Nombre de boulons', n), F('Plans de cisaillement', pl), F('Effort tranchant total V', V, 'kN'), F('Effort de traction total N', N, 'kN'), res1,
         E('h4', {}, 'Cordon de soudure d\'angle (méthode simplifiée)'), F('Acier', st), F('Gorge a', a, 'mm'), F('Longueur utile', Lw, 'mm'), F('Effort', Fw, 'kN'), res2,
-        E('div', { class: 'note' }, 'Méthodes simplifiées de l\'Eurocode 3 (EN 1993-1-8), γM2 = 1,25, valeurs de calcul (efforts déjà pondérés). La pression diamétrale et le poinçonnement ne sont pas vérifiés.'));
-      calc();
+        E('div', { class: 'note' }, 'Méthodes simplifiées de l\'Eurocode 3 (EN 1993-1-8), γM2 = 1,25, valeurs de calcul (efforts déjà pondérés), efforts répartis également entre les boulons. La pression diamétrale et le poinçonnement ne sont pas vérifiés.'));
+      calc1(); calc2();
     } else if (tab === 'trans') {
       const D = num(200), d = num(100), C = num(500), N1 = num(1450);
       const p = num(12.7), z1 = num(17), z2 = num(34), Cc = num(400);
       const m = num(2), g1 = num(20), g2 = num(60);
       const r1 = E('div'), r2 = E('div'), r3 = E('div');
-      const calc = () => {
-        const Dv = evalNum(D.value) || 1, dv = evalNum(d.value) || 1, Cv = evalNum(C.value) || 1, n1 = evalNum(N1.value) || 0;
-        r1.innerHTML = `<table class="tbl"><tr><td>Longueur primitive de courroie</td><td><b>${fmt(beltLength(Dv, dv, Cv), 0)} mm</b></td></tr><tr><td>Rapport</td><td>${fmt(Dv / dv, 3)}</td></tr><tr><td>Vitesse de la poulie menée</td><td>${fmt((n1 * dv) / Dv, 0)} tr/min</td></tr><tr><td>Vitesse linéaire de courroie</td><td>${fmt((Math.PI * dv * n1) / 60000, 2)} m/s</td></tr></table>`;
-        const ch = chainLinks(evalNum(p.value) || 1, evalNum(z1.value) || 1, evalNum(z2.value) || 1, evalNum(Cc.value) || 1);
-        r2.innerHTML = `<table class="tbl"><tr><td>Nombre de maillons (pair)</td><td><b>${ch.n}</b> (calcul ${fmt(ch.X, 2)})</td></tr><tr><td>Rapport</td><td>${fmt((evalNum(z2.value) || 1) / (evalNum(z1.value) || 1), 3)}</td></tr></table>`;
-        const mv = evalNum(m.value) || 1, a1 = evalNum(g1.value) || 1, a2 = evalNum(g2.value) || 1;
-        r3.innerHTML = `<table class="tbl"><tr><td>Entraxe</td><td><b>${fmt((mv * (a1 + a2)) / 2, 2)} mm</b></td></tr><tr><td>Rapport de réduction</td><td>${fmt(a2 / a1, 3)}</td></tr><tr><td>Ø primitifs</td><td>${fmt(mv * a1, 1)} / ${fmt(mv * a2, 1)} mm</td></tr></table>`;
-      };
-      for (const i of [D, d, C, N1, p, z1, z2, Cc, m, g1, g2]) i.addEventListener('input', calc);
+      const calc1 = safe(r1, () => {
+        const Dv = pos(D, 'Ø grande poulie'), dv = pos(d, 'Ø petite poulie'), Cv = pos(C, 'Entraxe'), n1 = nn(N1, 'Vitesse moteur');
+        if (Cv <= (Dv + dv) / 2) fail(`Entraxe trop faible : les poulies se touchent (il faut plus de ${fmt((Dv + dv) / 2, 1)} mm).`);
+        r1.innerHTML = `<table class="tbl"><tr><td>Longueur primitive de courroie</td><td><b>${fmt(beltLength(Dv, dv, Cv), 0)} mm</b></td></tr><tr><td>Rapport</td><td>${fmt(Dv / dv, 3)}</td></tr><tr><td>Vitesse de la poulie menée</td><td>${fmt((n1 * dv) / Dv, 0)} tr/min</td></tr><tr><td>Vitesse linéaire de courroie</td><td>${fmt((Math.PI * dv * n1) / 60000, 2)} m/s</td></tr><tr><td>Angle d'enroulement (petite poulie)</td><td>${fmt(beltWrap(Dv, dv, Cv), 0)}°</td></tr></table>
+          <div class="note">L = 2·C + π·(D + d)/2 + (D − d)²/(4·C) ; v = π·d·N/60 000 ; β = 180° − 2·asin((D − d)/(2·C)).</div>`;
+      });
+      const calc2 = safe(r2, () => {
+        const P_ = pos(p, 'Pas'), a1 = pos(z1, 'Dents pignon', { int: true }), a2 = pos(z2, 'Dents couronne', { int: true }), Cv = pos(Cc, 'Entraxe');
+        const dp = (z) => P_ / Math.sin(Math.PI / z);
+        if (Cv <= (dp(a1) + dp(a2)) / 2) fail(`Entraxe trop faible : les roues dentées se touchent (il faut plus de ${fmt((dp(a1) + dp(a2)) / 2, 1)} mm).`);
+        const ch = chainLinks(P_, a1, a2, Cv);
+        r2.innerHTML = `<table class="tbl"><tr><td>Nombre de maillons (pair)</td><td><b>${ch.n}</b> (calcul ${fmt(ch.X, 2)})</td></tr><tr><td>Entraxe réel avec ${ch.n} maillons</td><td>${fmt(ch.C, 1)} mm</td></tr><tr><td>Rapport</td><td>${fmt(a2 / a1, 3)}</td></tr><tr><td>Ø primitifs</td><td>${fmt(dp(a1), 1)} / ${fmt(dp(a2), 1)} mm</td></tr></table>
+          <div class="note">X = 2·C/p + (z1 + z2)/2 + p·(z2 − z1)²/(4·π²·C), arrondi au nombre pair supérieur ; Ø primitif = p / sin(180°/z).</div>`;
+      });
+      const calc3 = safe(r3, () => {
+        const mv = pos(m, 'Module'), a1 = pos(g1, 'Dents pignon', { int: true }), a2 = pos(g2, 'Dents roue', { int: true });
+        r3.innerHTML = `<table class="tbl"><tr><td>Entraxe</td><td><b>${fmt((mv * (a1 + a2)) / 2, 2)} mm</b></td></tr><tr><td>Rapport de réduction</td><td>${fmt(a2 / a1, 3)}</td></tr><tr><td>Ø primitifs</td><td>${fmt(mv * a1, 1)} / ${fmt(mv * a2, 1)} mm</td></tr><tr><td>Ø de tête</td><td>${fmt(mv * (a1 + 2), 1)} / ${fmt(mv * (a2 + 2), 1)} mm</td></tr><tr><td>Ø de pied</td><td>${fmt(mv * (a1 - 2.5), 1)} / ${fmt(mv * (a2 - 2.5), 1)} mm</td></tr></table>
+          <div class="note">Denture droite normale sans déport (profil ISO 53) : d = m·z ; da = m·(z + 2) ; df = m·(z − 2,5) ; a = m·(z1 + z2)/2.</div>`;
+      });
+      on([D, d, C, N1], calc1); on([p, z1, z2, Cc], calc2); on([m, g1, g2], calc3);
       body.append(E('h4', {}, 'Courroie (2 poulies)'), F('Ø grande poulie', D, 'mm'), F('Ø petite poulie (motrice)', d, 'mm'), F('Entraxe', C, 'mm'), F('Vitesse moteur', N1, 'tr/min'), r1,
         E('h4', {}, 'Chaîne à rouleaux'), F('Pas (12,7 = 08B / ½")', p, 'mm'), F('Dents pignon', z1), F('Dents couronne', z2), F('Entraxe', Cc, 'mm'), r2,
-        E('h4', {}, 'Engrenages droits'), F('Module', m), F('Dents pignon', g1), F('Dents roue', g2), r3);
-      calc();
+        E('h4', {}, 'Engrenages droits'), F('Module', m, 'mm'), F('Dents pignon', g1), F('Dents roue', g2), r3);
+      calc1(); calc2(); calc3();
     } else if (tab === 'bearing') {
       const C = num(13.5), P = num(2), N = num(1500), typ = sel(['Billes', 'Rouleaux'], 'Billes');
       const dw = num(2), De = num(20), na = num(8), gm = sel(Object.keys(SPRING_G), Object.keys(SPRING_G)[0]), fl = num(5);
       const r1 = E('div'), r2 = E('div');
-      const calc = () => {
-        const b = bearingLife(evalNum(C.value) || 1, evalNum(P.value) || 1, evalNum(N.value) || 1, typ.value === 'Rouleaux');
-        r1.innerHTML = `<table class="tbl"><tr><td>Durée L10</td><td>${fmt(b.L10, 1)} millions de tours</td></tr><tr><td><b>Durée en heures</b></td><td><b>${fmt(b.hours, 0)} h</b> (≈ ${fmt(b.hours / 2000, 1)} ans à 8 h/jour)</td></tr></table><div class="note">C = charge dynamique de base du catalogue fabricant (ex. 6204 : C ≈ 13,5 kN). P = charge équivalente.</div>`;
-        const d = evalNum(dw.value) || 0.1, Dm = (evalNum(De.value) || 1) - d, n = evalNum(na.value) || 1;
+      const calc1 = safe(r1, () => {
+        const roller = typ.value === 'Rouleaux';
+        const b = bearingLife(pos(C, 'Charge dynamique C'), pos(P, 'Charge équivalente P'), pos(N, 'Vitesse'), roller);
+        r1.innerHTML = `<table class="tbl"><tr><td>Durée L10</td><td>${fmt(b.L10, 1)} millions de tours</td></tr><tr><td><b>Durée en heures L10h</b></td><td><b>${fmt(b.hours, 0)} h</b> (≈ ${fmt(b.hours / 2000, 1)} ans à 8 h/jour, 250 jours/an)</td></tr></table>
+          <div class="note">L10 = (C/P)<sup>${roller ? '10/3' : '3'}</sup> millions de tours (${roller ? 'rouleaux' : 'billes'}) ; L10h = L10 × 10⁶ / (60 × N). Fiabilité 90 %. C = charge dynamique de base du catalogue fabricant (ex. 6204 : C ≈ 13,5 kN). P = charge équivalente.</div>`;
+      });
+      const calc2 = safe(r2, () => {
+        const d = pos(dw, 'Ø du fil'), Dext = pos(De, 'Ø extérieur'), n = pos(na, 'Spires actives'), f = nn(fl, 'Flèche');
+        const Dm = Dext - d;
+        if (Dm <= d) fail('Ø extérieur trop petit par rapport au fil (il faut Ø extérieur > 2 × Ø du fil).');
+        const w = Dm / d, kc = springK(w);
         const k = (SPRING_G[gm.value] * d ** 4) / (8 * Dm ** 3 * n);
-        const f = evalNum(fl.value) || 0, Fs = k * f, tau = (8 * Fs * Dm) / (Math.PI * d ** 3) * (1 + 0.5 * d / Dm);
-        r2.innerHTML = `<table class="tbl"><tr><td><b>Raideur k</b></td><td><b>${fmt(k, 2)} N/mm</b></td></tr><tr><td>Effort à ${fmt(f, 1)} mm</td><td>${fmt(Fs, 1)} N</td></tr><tr><td>Contrainte de torsion</td><td>${fmt(tau, 0)} MPa</td></tr></table>`;
-      };
-      for (const i of [C, P, N, typ, dw, De, na, gm, fl]) { i.addEventListener('input', calc); i.addEventListener('change', calc); }
+        const Fs = k * f, tau0 = (8 * Fs * Dm) / (Math.PI * d ** 3), tau = tau0 * kc;
+        r2.innerHTML = `<table class="tbl"><tr><td><b>Raideur k</b></td><td><b>${fmt(k, 2)} N/mm</b></td></tr><tr><td>Effort à ${fmt(f, 1)} mm</td><td>${fmt(Fs, 1)} N</td></tr><tr><td>Diamètre moyen / indice w</td><td>${fmt(Dm, 2)} mm / ${fmt(w, 2)}</td></tr><tr><td>Contrainte de torsion corrigée</td><td>${fmt(tau, 0)} MPa (non corrigée ${fmt(tau0, 0)} MPa)</td></tr></table>
+          ${w < 4 || w > 20 ? '<div class="errbox">⚠ Indice d\'enroulement w hors de la plage conseillée 4 à 20 (EN 13906-1).</div>' : ''}
+          <div class="note">k = G·d⁴ / (8·Dm³·n) avec G = ${fmt(SPRING_G[gm.value], 0)} MPa, Dm = De − d ; τ = k<sub>B</sub> × 8·F·Dm / (π·d³), k<sub>B</sub> = (w + 0,5)/(w − 0,75) = ${fmt(kc, 3)} (Bergsträsser, EN 13906-1).</div>`;
+      });
+      on([C, P, N, typ], calc1); on([dw, De, na, gm, fl], calc2);
       body.append(E('h4', {}, 'Durée de vie d\'un roulement (ISO 281)'), F('Charge dynamique C', C, 'kN'), F('Charge équivalente P', P, 'kN'), F('Vitesse', N, 'tr/min'), F('Type', typ), r1,
         E('h4', {}, 'Ressort de compression'), F('Ø du fil', dw, 'mm'), F('Ø extérieur', De, 'mm'), F('Spires actives', na), F('Matériau', gm), F('Flèche', fl, 'mm'), r2);
-      calc();
+      calc1(); calc2();
     } else if (tab === 'fluid') {
       const D = num(50), d = num(20), p = num(6), Q = num(20), c = num(200), cyc = num(10);
-      const r1 = E('div');
-      const calc = () => {
-        const Dv = evalNum(D.value) || 1, dv = Math.min(evalNum(d.value) || 0, Dv * 0.99), pv = evalNum(p.value) || 0, Qv = evalNum(Q.value) || 0, cv = evalNum(c.value) || 0;
+      const di = num(10), Lp = num(5), nu = num(46), rho = num(870);
+      const r1 = E('div'), r2 = E('div');
+      const calc1 = safe(r1, () => {
+        const Dv = pos(D, 'Alésage du vérin'), dv = nn(d, 'Ø de la tige'), pv = nn(p, 'Pression'), Qv = nn(Q, 'Débit'), cv = nn(c, 'Course'), cy = nn(cyc, 'Cycles par minute');
+        if (dv >= Dv) fail('Ø de la tige : doit être inférieur à l\'alésage du vérin.');
         const S = Math.PI * Dv * Dv / 4, S2 = S - Math.PI * dv * dv / 4;
-        const air = ((S + S2) * cv / 1e6) * (pv + 1.013); // litres normaux par cycle aller-retour
-        out.innerHTML = '';
-        r1.innerHTML = `<table class="tbl"><tr><td><b>Poussée (sortie)</b></td><td><b>${fmt(pv * 0.1 * S / 1000, 2)} kN</b> (${fmt(pv * 0.1 * S / 9.81, 0)} kg)</td></tr><tr><td><b>Traction (rentrée)</b></td><td><b>${fmt(pv * 0.1 * S2 / 1000, 2)} kN</b></td></tr>
+        const air = ((S + S2) * cv / 1e6) * (pv + 1.013) / 1.013; // litres normaux par cycle aller-retour
+        r1.innerHTML = `<table class="tbl"><tr><td><b>Poussée (sortie)</b></td><td><b>${fmt(pv * 0.1 * S / 1000, 2)} kN</b> (${fmt(pv * 0.1 * S / 9.81, 0)} kg)</td></tr><tr><td><b>Traction (rentrée)</b></td><td><b>${fmt(pv * 0.1 * S2 / 1000, 2)} kN</b> (${fmt(pv * 0.1 * S2 / 9.81, 0)} kg)</td></tr>
+          <tr><td>Section piston / annulaire</td><td>${fmt(S / 100, 2)} / ${fmt(S2 / 100, 2)} cm²</td></tr>
           <tr><td>Vitesse de sortie (hydraulique, débit Q)</td><td>${fmt((Qv * 1e6 / 60) / S / 1000, 3)} m/s</td></tr><tr><td>Vitesse de rentrée</td><td>${fmt((Qv * 1e6 / 60) / S2 / 1000, 3)} m/s</td></tr>
           <tr><td>Puissance hydraulique p·Q</td><td>${fmt((pv * Qv) / 600, 2)} kW</td></tr>
-          <tr><td>Consommation d'air (pneumatique)</td><td>${fmt(air, 2)} NL/cycle — ${fmt(air * (evalNum(cyc.value) || 0), 1)} NL/min</td></tr></table>
-          <div class="note">Efforts théoriques (sans frottement : comptez 85 à 90 % en pratique). Consommation d'air en litres normaux pour un aller-retour.</div>`;
-      };
-      for (const i of [D, d, p, Q, c, cyc]) i.addEventListener('input', calc);
-      body.append(F('Alésage du vérin', D, 'mm'), F('Ø de la tige', d, 'mm'), F('Pression', p, 'bar'), F('Débit (hydraulique)', Q, 'L/min'), F('Course', c, 'mm'), F('Cycles par minute', cyc), r1,
+          <tr><td>Consommation d'air (pneumatique)</td><td>${fmt(air, 2)} NL/cycle — ${fmt(air * cy, 1)} NL/min</td></tr></table>
+          <div class="note">F = p × π·D²/4 (1 bar = 0,1 N/mm²) ; v = Q / S ; P = p·Q/600 (kW, bar, L/min) ; air = (S + S<sub>annulaire</sub>) × course × (p + 1,013)/1,013. Efforts théoriques (sans frottement : comptez 85 à 90 % en pratique).</div>`;
+      });
+      const calc2 = safe(r2, () => {
+        const Qv = nn(Q, 'Débit'), dv = pos(di, 'Ø intérieur du tube'), Lv = nn(Lp, 'Longueur de tube'), nuv = pos(nu, 'Viscosité'), rv = pos(rho, 'Masse volumique');
+        const r = pipeLoss(Qv, dv, Lv, nuv, rv);
+        const regime = r.Re < 2300 ? 'laminaire' : r.Re < 1e5 ? 'turbulent' : 'turbulent (Blasius hors domaine, valeur approchée)';
+        r2.innerHTML = `<table class="tbl"><tr><td><b>Vitesse dans le tube</b></td><td><b>${fmt(r.v, 2)} m/s</b></td></tr><tr><td>Nombre de Reynolds</td><td>${fmt(r.Re, 0)} (${regime})</td></tr><tr><td><b>Perte de charge</b></td><td><b>${fmt(r.dp, 3)} bar</b> sur ${fmt(Lv, 1)} m</td></tr></table>
+          <div class="note">v = Q / (π·d²/4) ; Re = v·d/ν ; λ = 64/Re (laminaire) ou 0,3164·Re<sup>−0,25</sup> (Blasius, tube lisse) ; Δp = λ·(L/d)·ρ·v²/2, tube droit sans les raccords. Vitesses usuelles : aspiration 0,5 à 1,5 m/s, retour 2 à 4 m/s, pression 3 à 6 m/s. Huile ISO VG 46 : ν = 46 mm²/s à 40 °C.</div>`;
+      });
+      on([D, d, p, Q, c, cyc], calc1); on([Q, di, Lp, nu, rho], calc2);
+      body.append(F('Alésage du vérin', D, 'mm'), F('Ø de la tige', d, 'mm'), F('Pression', p, 'bar'), F('Débit (hydraulique)', Q, 'L/min'), F('Course', c, 'mm'), F('Cycles par minute', cyc, '/min'), r1,
+        E('h4', {}, 'Tuyauterie hydraulique (débit Q ci-dessus)'), F('Ø intérieur du tube', di, 'mm'), F('Longueur de tube', Lp, 'm'), F('Viscosité cinématique ν', nu, 'mm²/s'), F('Masse volumique ρ', rho, 'kg/m³'), r2,
         E('div', { class: 'btnrow' }, E('button', { class: 'btn', onclick: () => { this.closeModal(); this.libSearch('vérin'); } }, 'Vérins ISO 15552 au catalogue'), E('button', { class: 'btn', onclick: () => { this.closeModal(); this.libSearch('moteur'); } }, 'Moteurs IEC au catalogue')));
-      calc();
+      calc1(); calc2();
     } else {
-      const rows = Object.entries(THREADS).map(([k, v]) => `<tr><td><b>${k}</b></td><td>${fmt(v[0], 2)}</td><td>${fmt(v[1], 1)}</td><td>${fmt(v[2], 1)}</td><td>${fmt(v[3], 1)} × ${fmt(v[4], 1)}</td><td>${v[5]}</td></tr>`).join('');
-      out.innerHTML = `<table class="tbl"><tr><th>Filet</th><th>Pas</th><th>Ø foret taraudage</th><th>Ø passage (moyen)</th><th>Lamage CHC Ø × prof.</th><th>Couple 8.8 (N·m)*</th></tr>${rows}</table><div class="note">* Couple de serrage indicatif pour vis classe 8.8, frottement µ ≈ 0,14 (lubrification légère). Vérifiez selon votre application.</div>`;
+      const dn = num(12), P = num(1.75), r1 = E('div');
+      const calc = safe(r1, () => {
+        const d = pos(dn, 'Ø nominal'), pv = pos(P, 'Pas', { max: d / 2 });
+        const t = threadInfo(d, pv), key = 'M' + fmtIn(d);
+        const kind = THREADS[key]?.[0] === pv ? ' (pas gros ISO 261)' : FINE_PITCH[key]?.includes(pv) ? ' (pas fin ISO 261)' : '';
+        r1.innerHTML = `<table class="tbl"><tr><td><b>Ø de perçage avant taraudage</b></td><td><b>${fmt(t.drill, 2)} mm</b></td></tr><tr><td>Section résistante A<sub>s</sub></td><td>${fmt(t.As, 1)} mm²</td></tr><tr><td>Ø sur flancs d<sub>2</sub></td><td>${fmt(t.d2, 3)} mm</td></tr><tr><td>Ø à fond de filet de la vis d<sub>3</sub></td><td>${fmt(t.d3, 3)} mm</td></tr><tr><td>Ø intérieur de l'écrou D<sub>1</sub></td><td>${fmt(t.D1, 3)} mm</td></tr></table>
+          <div class="note">M${fmtIn(d)} × ${fmtIn(pv)}${kind} — profil métrique ISO 68-1 : perçage ≈ d − P ; A<sub>s</sub> = π/4 × (d − 0,9382·P)² ; d<sub>2</sub> = d − 0,6495·P ; d<sub>3</sub> = d − 1,2269·P ; D<sub>1</sub> = d − 1,0825·P.</div>`;
+      });
+      dn.addEventListener('input', () => { const k = 'M' + fmtIn(evalNum(dn.value) ?? 0); if (THREADS[k]) P.value = fmtIn(THREADS[k][0]); });
+      on([dn, P], calc);
+      const rows = Object.entries(THREADS).map(([k, v]) => `<tr><td><b>${k}</b></td><td>${fmt(v[0], 2)}</td><td>${fmt(v[1], 2)}</td><td>${(FINE_PITCH[k] || []).map((f) => `${fmt(f, 2)} → Ø ${fmt(threadInfo(+k.slice(1), f).drill, 2)}`).join('<br>')}</td><td>${fmt(threadInfo(+k.slice(1), v[0]).As, 1)}</td><td>${fmt(v[2], 1)}</td><td>${fmt(v[3], 1)} × ${fmt(v[4], 1)}</td><td>${fmt(v[5], 1)}</td></tr>`).join('');
+      body.append(E('h4', {}, 'Filetage métrique quelconque'), F('Ø nominal d', dn, 'mm'), F('Pas P', P, 'mm'), r1, E('h4', {}, 'Tableau des filetages courants'));
+      out.innerHTML = `<table class="tbl"><tr><th>Filet</th><th>Pas gros</th><th>Ø foret taraudage</th><th>Pas fin → Ø foret</th><th>A<sub>s</sub> (mm²)</th><th>Ø passage (moyen)</th><th>Lamage CHC Ø × prof.</th><th>Couple 8.8 (N·m)*</th></tr>${rows}</table><div class="note">Pas selon ISO 261, perçage de passage série moyenne ISO 273, lamages pour vis CHC ISO 4762.<br>* Couple de serrage indicatif pour vis classe 8.8, frottement µ ≈ 0,14 (lubrification légère). Vérifiez selon votre application.</div>`;
+      calc();
     }
-    this.modal(E('div', { style: 'min-width:520px' }, E('h2', { html: icon('calc', 22) + 'Calculateurs d\'atelier' }), head, body, out,
-      E('div', { class: 'actions' }, E('button', { class: 'btn', onclick: () => this.closeModal() }, 'Fermer'))));
+    const copy = () => {
+      const box = $('#modal .box'), lines = [`FormaCAD — ${tabs.find(([k]) => k === tab)[1]}`];
+      for (const el of box.querySelectorAll('h4, .field, table.tbl tr, .calc-out > p, .errbox')) {
+        if (el.closest('[style*="display: none"]')) continue;
+        if (el.tagName === 'H4') lines.push('', el.textContent);
+        else if (el.classList.contains('field')) {
+          const i = el.querySelector('input, select');
+          const v = i.type === 'checkbox' ? (i.checked ? 'oui' : 'non') : i.value;
+          lines.push(`${el.firstChild.textContent} : ${v} ${el.lastChild.textContent}`.trim());
+        } else if (el.tagName === 'TR') lines.push([...el.cells].map((c) => c.innerText.trim().replace(/\s+/g, ' ')).join('\t'));
+        else lines.push(el.innerText.trim());
+      }
+      const txt = lines.join('\n');
+      const done = () => this.toast('Résultats copiés dans le presse-papiers');
+      const fallback = () => { const ta = E('textarea', { style: 'position:fixed;opacity:0' }); ta.value = txt; document.body.append(ta); ta.select(); const ok = document.execCommand('copy'); ta.remove(); ok ? done() : this.toast('Copie impossible dans ce navigateur', true); };
+      if (navigator.clipboard?.writeText) navigator.clipboard.writeText(txt).then(done, fallback); else fallback();
+    };
+    this.modal(E('div', { class: 'calc-dlg', style: 'min-width:520px' }, E('h2', { html: icon('calc', 22) + 'Calculateurs d\'atelier' }), head, body, out,
+      E('div', { class: 'actions' }, E('button', { class: 'btn', title: 'Copier les données et résultats (collables dans Excel ou un courriel)', onclick: copy }, 'Copier les résultats'), E('button', { class: 'btn', onclick: () => this.closeModal() }, 'Fermer'))));
   }
 
   // ================================================================ guides pas à pas
@@ -2664,7 +3082,7 @@ class App {
 
   // ================================================================ fichiers
   newProject() {
-    if (this.model.objects.length && !confirm('Créer un nouveau projet ? Les modifications non enregistrées seront perdues.')) return;
+    if (this.isDirty() && !confirm('Créer un nouveau projet ? Les modifications non enregistrées seront perdues.')) return;
     if (this.mode !== 'normal') this.cancelMode();
     this.model.reset();
     this.model.blobs.clear();
@@ -2673,12 +3091,25 @@ class App {
     this.docName = 'Sans titre';
     this.undoStack = [];
     this.commit();
+    this.markSaved();
     this.refresh();
   }
 
   saveProject() {
-    download(this.model.toFile(), safeName(this.docName) + '.fcad', 'application/json');
+    if (this.mode === 'sketch') this.exitSketch(true);
+    download(this.model.toFile({ name: this.docName }), safeName(this.docName) + '.fcad', 'application/json');
+    this.markSaved();
     this.toast('Projet enregistré (fichier .fcad)');
+  }
+
+  /** Indicateur d'attente (les gros STEP bloquent la page pendant la lecture) */
+  busy(msg) {
+    let b = $('#busy');
+    if (!msg) { b?.remove(); return Promise.resolve(); }
+    if (!b) { b = E('div', { id: 'busy' }); document.body.append(b); }
+    b.innerHTML = `<div><span class="spin"></span>${msg}</div>`;
+    // laisser le navigateur afficher l'indicateur avant le calcul
+    return new Promise((r) => requestAnimationFrame(() => setTimeout(r, 30)));
   }
 
   openFile(accept) {
@@ -2693,20 +3124,37 @@ class App {
       const ext = f.name.split('.').pop().toLowerCase();
       try {
         if (ext === 'fcad' || ext === 'json') {
+          const txt = await f.text();
+          if (this.isDirty() && !confirm(`Ouvrir « ${f.name} » ? Les modifications non enregistrées du projet actuel seront perdues.`)) continue;
           if (this.mode !== 'normal') this.cancelMode();
-          this.model.fromFile(await f.text());
-          this.docName = f.name.replace(/\.[^.]+$/, '');
-          this.selection = [];
-          this.undoStack = [];
-          this.commit();
-          this.refresh();
-          this.setStdView('iso');
-          this.toast('Projet ouvert : ' + f.name);
+          const prev = this.model.toFile(), prevName = this.docName;
+          try {
+            const meta = this.model.fromFile(txt);
+            this.docName = meta.name || f.name.replace(/\.fcad\.json$|\.[^.]+$/i, '');
+            this.selection = [];
+            this.undoStack = [];
+            this.commit();
+            this.markSaved();
+            this.refresh();
+            this.setStdView('iso');
+            this.toast('Projet ouvert : ' + f.name);
+            if (meta.missing) this.toast(`${meta.missing} corps importé(s) absent(s) du fichier`, true);
+            if (meta.newer) this.toast('Projet créé avec une version plus récente de FormaCAD : certains éléments peuvent manquer', true);
+          } catch (e) {
+            // revenir au projet précédent plutôt que de laisser un document à moitié chargé
+            this.model.fromFile(prev);
+            this.docName = prevName;
+            this.undoStack = [];
+            this.commit(false);
+            this.refresh();
+            throw e;
+          }
           continue;
         }
         this.setHint('⏳ Import de ' + f.name + '…');
-        if (/^(step|stp|iges|igs|brep|brp)$/.test(ext)) this.toast('Lecture du fichier ' + ext.toUpperCase() + ' (noyau OpenCascade)…');
-        const r = await importFile(f);
+        if (/^(step|stp|iges|igs|brep|brp)$/.test(ext) || f.size > 5e6) await this.busy(`Lecture de ${f.name} (${f.size > 1e6 ? (f.size / 1e6).toFixed(1).replace('.', ',') + ' Mo' : Math.ceil(f.size / 1e3) + ' ko'})…<small>${/^(step|stp|iges|igs|brep|brp)$/.test(ext) ? 'Conversion du modèle exact en facettes (noyau OpenCascade). Cela peut prendre quelques secondes.' : 'Patientez…'}</small>`);
+        let r;
+        try { r = await importFile(f); } finally { await this.busy(null); }
         if (r.sketch) {
           if (this.mode === 'sketch') {
             this.editor.obj.params.entities.push(...r.sketch);
@@ -2719,7 +3167,8 @@ class App {
             this.refresh();
             this.setStdView('top');
           }
-          this.toast(`DXF importé comme esquisse (${r.sketch.length} éléments) : vous pouvez l'extruder`);
+          this.toast(`DXF importé comme esquisse (${r.sketch.length} élément${r.sketch.length > 1 ? 's' : ''}${r.unit ? ', unités : ' + r.unit : ''}) : vous pouvez l'extruder`);
+          if (r.skipped) this.toast('Éléments DXF ignorés (non gérés) : ' + r.skipped);
           continue;
         }
         const ids = [];
@@ -2733,11 +3182,12 @@ class App {
         this.selection = ids;
         this.refresh();
         this.fitView();
-        this.toast(`${f.name} importé`);
+        const tri = r.bodies.reduce((n, b) => n + b.position.length / 9, 0);
+        this.toast(`${f.name} importé : ${r.bodies.length > 1 ? r.bodies.length + ' corps, ' : ''}${fmt(tri, 0)} facettes${r.unit ? ' (unités du fichier : ' + r.unit + ', converties en mm)' : ''}`);
       } catch (e) {
         console.error(e);
         this.toast(`Échec de l'import de ${f.name} : ${e.message}`, true);
-        this.refresh();
+        try { this.refresh(); } catch { /* rien */ }
       }
     }
   }
@@ -2782,6 +3232,7 @@ class App {
         case 'ply': download(EX.toPLY(b), n + '.ply', 'text/plain'); break;
         case 'glb': download(await EX.toGLB(b), n + '.glb', 'model/gltf-binary'); break;
         case 'dxf3d': download(EX.toDxf3D(b), n + '_3d.dxf', 'application/dxf'); break;
+        case '3mf': download(await EX.to3MF(b), n + '.3mf', 'model/3mf'); break;
       }
       this.toast(`Export ${fmtName.toUpperCase()} : ${b.length} corps (${this.selection.length ? 'sélection' : 'tout le visible'})`);
     } catch (e) { this.toast('Erreur d\'export : ' + e.message, true); }
@@ -2814,6 +3265,7 @@ class App {
         it('sketch', 'Esquisse – DXF', 'contour exact pour laser / CNC', () => this.exportSketch('dxf')),
         it('export', 'STEP (.step)', 'échange avec toute CAO', () => this.export3D('step')),
         it('export', 'STL (.stl)', 'impression 3D', () => this.export3D('stl')),
+        it('export', '3MF (.3mf)', 'impression 3D, couleurs', () => this.export3D('3mf')),
         it('export', 'OBJ (.obj)', 'rendu, Blender', () => this.export3D('obj')),
         it('export', 'GLB (.glb)', 'web, réalité augmentée', () => this.export3D('glb')),
         it('export', 'PLY (.ply)', 'maillage coloré', () => this.export3D('ply')),
@@ -2860,11 +3312,12 @@ class App {
     const cb = (label, obj, k, full = false) => { const c = E('input', { type: 'checkbox', checked: obj[k], onchange: () => { obj[k] = c.checked; full ? update() : redraw(); } }); return E('label', { class: 'field', style: 'cursor:pointer' }, c, E('span', { style: 'flex:1' }, label)); };
     const txt = (label, obj, k) => { const i = E('input', { type: 'text', value: obj[k] || '', style: 'width:100%', onchange: () => { obj[k] = i.value; persist(); redraw(); } }); return E('div', { class: 'f2' }, E('span', {}, label), i); };
     const paper = E('select', { onchange: () => { opts.paper = paper.value; persist(); redraw(); } }, ...['A4', 'A3', 'A2', 'A1', 'A0', 'Aucun'].map((p) => E('option', { value: p, selected: p === opts.paper }, p === 'Aucun' ? 'Sans cadre (1:1)' : p + ' paysage')));
+    const scaleSel = E('select', { title: 'Échelle normalisée (ISO 5455)', onchange: () => { opts.scale = +scaleSel.value || 0; redraw(); } }, E('option', { value: '0' }, 'Auto'), ...EX.SCALES.map((k) => E('option', { value: String(k) }, EX.scaleLabel(k))));
     const n = safeName(this.docName);
     const box = E('div', {},
       E('h2', { html: icon('drawing', 22) + 'Mise en plan' }),
       E('div', { class: 'drawing-wrap' }, prev, E('div', { class: 'drawing-opts' },
-        E('div', { class: 'field' }, E('label', {}, 'Format'), paper), E('div', { class: 'note', style: 'margin-bottom:6px' }, scaleInfo),
+        E('div', { class: 'field' }, E('label', {}, 'Format'), paper), E('div', { class: 'field' }, E('label', {}, 'Échelle'), scaleSel), E('div', { class: 'note', style: 'margin-bottom:6px' }, scaleInfo),
         E('h4', {}, 'Vues'), ...Object.keys(views).map((v) => cb(v, views, v, true)),
         E('h4', {}, 'Options'), cb('Lignes cachées', opts, 'hidden', true), cb('Cotes d\'encombrement', opts, 'dims'), cb('Nomenclature', opts, 'withBom'), welds.length ? cb(`Symboles de soudure (${welds.length})`, opts, 'withWelds') : null,
         E('h4', {}, 'Cartouche'), txt('Titre', opts, 'title'), txt('Société', opts.fields, 'societe'), txt('Dessiné par', opts.fields, 'auteur'), txt('Matière', opts.fields, 'matiere'), txt('Indice', opts.fields, 'indice'),
@@ -2887,19 +3340,23 @@ class App {
     const bodies = this.model.worldBodies();
     if (!bodies.length) return this.toast('Aucun solide visible', true);
     let tv = 0, tm = 0;
-    const box = new THREE.Box3();
+    const box = new THREE.Box3(), G = new THREE.Vector3();
     const rows = bodies.map((b) => {
-      const v = Model.volume(b.geom) / 1000;
+      const v = this.model.objectVolume(b.obj) / 1000;
       const m = v * (MATERIALS[b.obj.material]?.density || 1);
+      const c = Model.massProps(b.geom).center;
       tv += v; tm += m;
+      if (c) G.addScaledVector(c, m);
       b.geom.computeBoundingBox(); box.union(b.geom.boundingBox);
       return `<tr><td>${esc(b.name)}</td><td>${esc(b.obj.material)}</td><td style="text-align:right">${fmt(v)}</td><td style="text-align:right">${fmt(m, 1)}</td></tr>`;
     }).join('');
     const sz = box.getSize(new THREE.Vector3());
+    if (tm > 0) G.divideScalar(tm);
     this.modal(`<h2>${icon('layers', 22)}Propriétés physiques</h2>
       <table style="border-collapse:collapse;width:100%;font-size:12.5px"><tr style="text-align:left;color:var(--muted)"><th>Corps</th><th>Matériau</th><th style="text-align:right">Volume (cm³)</th><th style="text-align:right">Masse (g)</th></tr>${rows}
       <tr style="font-weight:700;border-top:1px solid var(--line)"><td>Total</td><td></td><td style="text-align:right">${fmt(tv)}</td><td style="text-align:right">${fmt(tm, 1)}</td></tr></table>
-      <p>Encombrement global : <b>${fmt(sz.x, 1)} × ${fmt(sz.y, 1)} × ${fmt(sz.z, 1)} mm</b></p>
+      <p>Encombrement global : <b>${fmt(sz.x, 1)} × ${fmt(sz.y, 1)} × ${fmt(sz.z, 1)} mm</b><br>
+      Masse totale : <b>${tm >= 1000 ? fmt(tm / 1000, 3) + ' kg' : fmt(tm, 1) + ' g'}</b> — Centre de gravité de l'ensemble : <b>X ${fmt(G.x, 1)} ; Y ${fmt(G.y, 1)} ; Z ${fmt(G.z, 1)} mm</b></p>
       <div class="actions"><button class="btn" onclick="document.getElementById('modal').classList.add('hidden')">Fermer</button></div>`);
   }
 
@@ -2931,7 +3388,7 @@ class App {
 
   loadExample() {
     if (this.mode !== 'normal') this.cancelMode();
-    if (this.model.objects.length && !confirm('Remplacer le projet actuel par l\'exemple ?')) return;
+    if (this.isDirty() && !confirm('Remplacer le projet actuel par l\'exemple ? Les modifications non enregistrées seront perdues.')) return;
     this.model.reset();
     const M = this.model;
     const plate = M.add({ type: 'plate', name: 'Platine', params: { l: 160, w: 100, h: 20, r: 8, hd: 0, m: 12 }, material: 'Aluminium' });

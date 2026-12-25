@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "vite --open",
     "build": "vite build && vite build --mode single && node scripts/rename.mjs",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:e2e": "node tests/e2e/run.cjs"
   },
   "repository": {
     "type": "git",
