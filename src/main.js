@@ -2782,6 +2782,7 @@ class App {
         case 'ply': download(EX.toPLY(b), n + '.ply', 'text/plain'); break;
         case 'glb': download(await EX.toGLB(b), n + '.glb', 'model/gltf-binary'); break;
         case 'dxf3d': download(EX.toDxf3D(b), n + '_3d.dxf', 'application/dxf'); break;
+        case '3mf': download(await EX.to3MF(b), n + '.3mf', 'model/3mf'); break;
       }
       this.toast(`Export ${fmtName.toUpperCase()} : ${b.length} corps (${this.selection.length ? 'sélection' : 'tout le visible'})`);
     } catch (e) { this.toast('Erreur d\'export : ' + e.message, true); }
@@ -2814,6 +2815,7 @@ class App {
         it('sketch', 'Esquisse – DXF', 'contour exact pour laser / CNC', () => this.exportSketch('dxf')),
         it('export', 'STEP (.step)', 'échange avec toute CAO', () => this.export3D('step')),
         it('export', 'STL (.stl)', 'impression 3D', () => this.export3D('stl')),
+        it('export', '3MF (.3mf)', 'impression 3D, couleurs', () => this.export3D('3mf')),
         it('export', 'OBJ (.obj)', 'rendu, Blender', () => this.export3D('obj')),
         it('export', 'GLB (.glb)', 'web, réalité augmentée', () => this.export3D('glb')),
         it('export', 'PLY (.ply)', 'maillage coloré', () => this.export3D('ply')),
@@ -2860,11 +2862,12 @@ class App {
     const cb = (label, obj, k, full = false) => { const c = E('input', { type: 'checkbox', checked: obj[k], onchange: () => { obj[k] = c.checked; full ? update() : redraw(); } }); return E('label', { class: 'field', style: 'cursor:pointer' }, c, E('span', { style: 'flex:1' }, label)); };
     const txt = (label, obj, k) => { const i = E('input', { type: 'text', value: obj[k] || '', style: 'width:100%', onchange: () => { obj[k] = i.value; persist(); redraw(); } }); return E('div', { class: 'f2' }, E('span', {}, label), i); };
     const paper = E('select', { onchange: () => { opts.paper = paper.value; persist(); redraw(); } }, ...['A4', 'A3', 'A2', 'A1', 'A0', 'Aucun'].map((p) => E('option', { value: p, selected: p === opts.paper }, p === 'Aucun' ? 'Sans cadre (1:1)' : p + ' paysage')));
+    const scaleSel = E('select', { title: 'Échelle normalisée (ISO 5455)', onchange: () => { opts.scale = +scaleSel.value || 0; redraw(); } }, E('option', { value: '0' }, 'Auto'), ...EX.SCALES.map((k) => E('option', { value: String(k) }, EX.scaleLabel(k))));
     const n = safeName(this.docName);
     const box = E('div', {},
       E('h2', { html: icon('drawing', 22) + 'Mise en plan' }),
       E('div', { class: 'drawing-wrap' }, prev, E('div', { class: 'drawing-opts' },
-        E('div', { class: 'field' }, E('label', {}, 'Format'), paper), E('div', { class: 'note', style: 'margin-bottom:6px' }, scaleInfo),
+        E('div', { class: 'field' }, E('label', {}, 'Format'), paper), E('div', { class: 'field' }, E('label', {}, 'Échelle'), scaleSel), E('div', { class: 'note', style: 'margin-bottom:6px' }, scaleInfo),
         E('h4', {}, 'Vues'), ...Object.keys(views).map((v) => cb(v, views, v, true)),
         E('h4', {}, 'Options'), cb('Lignes cachées', opts, 'hidden', true), cb('Cotes d\'encombrement', opts, 'dims'), cb('Nomenclature', opts, 'withBom'), welds.length ? cb(`Symboles de soudure (${welds.length})`, opts, 'withWelds') : null,
         E('h4', {}, 'Cartouche'), txt('Titre', opts, 'title'), txt('Société', opts.fields, 'societe'), txt('Dessiné par', opts.fields, 'auteur'), txt('Matière', opts.fields, 'matiere'), txt('Indice', opts.fields, 'indice'),
