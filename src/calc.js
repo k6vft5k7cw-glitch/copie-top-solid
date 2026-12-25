@@ -74,8 +74,9 @@ export function fit(D, hole, shaft) {
 
 /** Développé d'un pli unique : cotes extérieures a et b */
 export function bend({ a, b, A, e, Ri, K }) {
-  const t = (Math.min(Math.abs(A), 179) * Math.PI) / 360;
-  const sb = (Ri + e) * Math.tan(t);
+  // retrait extérieur DIN 6935 : intersection des faces extérieures jusqu'à 90° de pli, tangente extérieure au-delà
+  const t = Math.min(Math.abs(A), 180);
+  const sb = t <= 90 ? (Ri + e) * Math.tan((t * Math.PI) / 360) : Ri + e;
   const ba = (Math.abs(A) * Math.PI / 180) * (Ri + K * e);
   return { sb, ba, bd: 2 * sb - ba, L: a + b - 2 * sb + ba };
 }

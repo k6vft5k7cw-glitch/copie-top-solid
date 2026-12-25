@@ -818,6 +818,13 @@ class App {
           ps.append(E('div', { class: 'field' }, E('label', {}, d.label), t, E('span', { class: 'unit' })));
         } else ps.append(this.numField(d.label, o.params[d.k], (v) => set(() => { o.params[d.k] = Math.max(d.min ?? 0.01, d.step === 1 ? Math.round(v) : v); }), d.unit, 'p.' + d.k));
       }
+      try { // résumé du développé : longueur, surface, masse du flan
+        const f = sheetFlat(o.params), ar = sketchShapesArea(f.entities), [k0, v0] = f.info[0];
+        const kg = (ar * o.params.e / 1e6) * (MATERIALS[o.material]?.density || 7.85);
+        ps.append(E('div', { class: 'info', style: 'margin-top:6px' },
+          E('span', {}, k0), E('b', {}, typeof v0 === 'number' ? fmt(v0, 1) + (/segments|°/.test(k0) ? '' : ' mm') : String(v0)),
+          E('span', {}, 'Flan : surface / masse'), E('b', {}, `${fmt(ar / 1e6, 3)} m² – ${fmt(kg, 2)} kg`)));
+      } catch (e) { if (e.message !== (this.model.errors.get(o.id) || this.model.errors.get('b' + o.id))) ps.append(E('div', { class: 'errbox', style: 'margin-top:6px' }, e.message)); }
       ps.append(E('button', { class: 'btn big primary', style: 'margin-top:6px', onclick: () => this.flatDialog(o), html: icon('flat', 16) + 'Développé à plat (DXF)' }));
     } else if (o.type === 'weld') {
       ps.append(this.numField('Gorge a', o.params.a, (v) => set(() => { o.params.a = Math.max(1, v); this.weldA = o.params.a; }), 'mm', 'p.a'));
