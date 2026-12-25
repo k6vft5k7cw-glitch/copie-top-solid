@@ -42,34 +42,55 @@ function orient(g) {
 
 /** Surface réglée (génératrices bas→haut, boucle fermée) épaissie de e de part et d'autre */
 function ruledSolid(rulings, e) {
-  const n = rulings.length;
-  const offs = [];
-  for (let i = 0; i < n; i++) {
-    const [B, T] = rulings[i];
-    const [Bp, Tp] = rulings[(i - 1 + n) % n], [Bn, Tn] = rulings[(i + 1) % n];
-    const tan = Bn.clone().add(Tn).sub(Bp).sub(Tp);
-    const nn = tan.cross(T.clone().sub(B)).normalize();
-    // décalage horizontal pour garder les bords dans leurs plans (bas et haut)
-    const h = nn.clone().setZ(0);
-    offs.push(h.lengthSq() > 1e-9 ? h.normalize().multiplyScalar((e / 2) / Math.max(0.2, Math.hypot(nn.x, nn.y))) : nn.multiplyScalar(e / 2));
-  }
-  // un sommet partagé par plusieurs génératrices (éventail) reçoit un décalage unique : pas de repli
-  const shared = (k) => {
-    const acc = new Map();
-    rulings.forEach((r, i) => { const a = acc.get(r[k]) || V(0, 0, 0); acc.set(r[k], a.add(offs[i])); });
-    const cnt = new Map();
-    rulings.forEach((r) => cnt.set(r[k], (cnt.get(r[k]) || 0) + 1));
-    const len = new Map();
-    rulings.forEach((r, i) => len.set(r[k], Math.max(len.get(r[k]) || 0, offs[i].length())));
-    const one = new Map();
-    for (const [key, a] of acc) one.set(key, a.clone().normalize().multiplyScalar(len.get(key)));
-    return rulings.map((r, i) => (cnt.get(r[k]) > 1 ? one.get(r[k]) : offs[i]));
+  const n = rulings.length, h = e / 2;
+  // normale de la facette entre les génératrices i et i+1 (même sens pour toutes)
+  const faceN = (i) => {
+    const [B, T] = rulings[i], [Bn, Tn] = rulings[(i + 1) % n];
+    const along = Bn.clone().sub(B).add(Tn.clone().sub(T));
+    const nn = along.cross(T.clone().add(Tn).sub(B).sub(Bn));
+    return nn.lengthSq() > 1e-18 ? nn.normalize() : null;
   };
-  const ofB = shared(0), ofT = shared(1);
+  const fN = rulings.map((_, i) => faceN(i));
+  for (let k = 0; k < n; k++) if (!fN[k]) { for (let j = 1; j < n; j++) { const c = fN[(k - j + n) % n] || fN[(k + j) % n]; if (c) { fN[k] = c.clone(); break; } } }
+  // décalage horizontal (les bords restent dans les plans bas et haut) tel que la distance à chaque facette voisine vaille e/2
+  const offset = (nL, nR) => {
+    const det = nL.x * nR.y - nL.y * nR.x;
+    if (Math.abs(det) > 1e-3) {
+      const o = V((h * nR.y - h * nL.y) / det, (h * nL.x - h * nR.x) / det, 0);
+      if (o.length() < 6 * e) return o; // onglet (pli vif)
+    }
+    const m = nL.clone().add(nR).normalize();
+    const hz = Math.hypot(m.x, m.y);
+    if (hz < 0.05) return V(0, 0, h / (m.z || 1)); // surface presque horizontale
+    return V(m.x, m.y, 0).normalize().multiplyScalar(h / Math.max(0.2, hz));
+  };
+  const offs = rulings.map((_, i) => offset(fN[(i - 1 + n) % n], fN[i]));
+  // un sommet partagé par plusieurs génératrices (éventail) : côté concave = onglet unique entre la première et la dernière
+  // facette (pas de repli), côté convexe = décalage propre à chaque génératrice (arrondi, épaisseur exacte)
+  const shared = (k) => {
+    const idx = new Map();
+    rulings.forEach((r, i) => { if (!idx.has(r[k])) idx.set(r[k], []); idx.get(r[k]).push(i); });
+    const plus = offs.slice(), minus = offs.slice();
+    for (const [, list] of idx) {
+      if (list.length < 2) continue;
+      let m, sg = 0;
+      if (list.length === n) { // sommet de cône : décalage vertical moyen
+        const mz = fN.reduce((a, v) => a + v.z, 0) / n;
+        m = V(0, 0, Math.abs(mz) > 0.05 ? h / mz : 0);
+      } else {
+        m = offset(fN[(list[0] - 1 + n) % n], fN[list[list.length - 1]]);
+        const o = 1 - k, P0 = rulings[list[0]][o], P1 = rulings[list[list.length - 1]][o], Pm = rulings[list[list.length >> 1]][o];
+        sg = Math.sign(Pm.clone().sub(P0.clone().add(P1).multiplyScalar(0.5)).dot(m));
+      }
+      for (const i of list) { if (sg <= 0) plus[i] = m; if (sg >= 0) minus[i] = m; }
+    }
+    return [plus, minus];
+  };
+  const [pB, mB] = shared(0), [pT, mT] = shared(1);
   const ob = [], ot = [], it = [], ib = [];
   rulings.forEach(([B, T], i) => {
-    ob.push(B.clone().add(ofB[i])); ot.push(T.clone().add(ofT[i]));
-    it.push(T.clone().sub(ofT[i])); ib.push(B.clone().sub(ofB[i]));
+    ob.push(B.clone().add(pB[i])); ot.push(T.clone().add(pT[i]));
+    it.push(T.clone().sub(mT[i])); ib.push(B.clone().sub(mB[i]));
   });
   return ringsSolid([ob, ot, it, ib]);
 }
@@ -135,9 +156,34 @@ function radii(D, e, ref) {
   return { ro: o, ri: o - e, rm: o - e / 2 };
 }
 
+/** Rayons moyens d'un tronc de cône : les diamètres sont cotés dans les plans bas / haut, où la paroi inclinée
+ *  d'un angle φ sur la verticale occupe une largeur horizontale e / cos φ (sommet : rayon nul) */
+function coneRadii(p) {
+  const c = p.H / Math.hypot(p.H, (p.D1 - p.D2) / 2) || 1;
+  const k = p.ref === 'Intérieur' ? -1 : p.ref === 'Fibre neutre' ? 0 : 1;
+  const rm = (D) => Math.max(0, D / 2 - (k * p.e) / (2 * c));
+  return { a: rm(p.D1), b: rm(p.D2), cosPhi: c };
+}
+
+/** Retrait extérieur d'un pli (DIN 6935) : cotes à l'intersection des faces extérieures jusqu'à 90° de pli,
+ *  à la tangente extérieure au-delà (pli aigu, ourlet) */
+export function bendSetback(a, Ri, e) {
+  const t = Math.min(Math.abs(a), 180);
+  return t <= 90 ? (Ri + e) * Math.tan((t * D2R) / 2) : Ri + e;
+}
+
+/** Facteur K (position de la fibre neutre Ri + K·e) d'après DIN 6935 : k = 0,65 + 0,5·log10(r/s), K = k/2, plafonné à 0,5 */
+export function dinK(Ri, e) {
+  if (!(Ri > 0) || !(e > 0)) return 0.3;
+  return Math.max(0, Math.min(0.5, (0.65 + 0.5 * Math.log10(Ri / e)) / 2));
+}
+
+const fmt2 = (v) => String(Math.round(v * 100) / 100).replace('.', ',');
+
 const P = (k, label, def, extra = {}) => ({ k, label, def, unit: 'mm', min: 0, ...extra });
 const REF = { k: 'ref', label: 'Cotes données à', def: 'Extérieur', options: ['Extérieur', 'Intérieur', 'Fibre neutre'] };
 const E = P('e', 'Épaisseur tôle', 3, { min: 0.1 });
+const ELBOW_ENDS = { k: 'ends', label: 'Extrémités', def: 'Bouts droits (demi-segments)', options: ['Bouts droits (demi-segments)', 'Segments entiers'] };
 
 // ---------------------------------------------------------------- générateurs
 export const SHEET = {
@@ -148,14 +194,16 @@ export const SHEET = {
       { k: 'profile', label: 'Profil (long;angle;long…)', def: '40;90;80;90;40', unit: '', text: true },
       P('W', 'Largeur', 200), E, P('Ri', 'Rayon intérieur de pliage', 3), { k: 'K', label: 'Facteur K', def: 0.33, unit: '', min: 0, step: 0.01 },
     ],
-    help: 'Longueurs = cotes extérieures (hors-tout) de chaque aile. Angles en degrés : positif = pli vers le haut, négatif = vers le bas (90 = équerre).',
+    help: 'Longueurs = cotes extérieures (hors-tout) de chaque aile, comme DIN 6935 : jusqu\'à 90° de pli jusqu\'à l\'intersection des faces extérieures, au-delà (pli aigu, ourlet 180°) jusqu\'à la tangente extérieure du pli. Angles en degrés : positif = pli vers le haut, négatif = vers le bas (90 = équerre).',
     parse(p) {
       const v = String(p.profile).replace(/,/g, '.').split(/[;\s]+/).filter(Boolean).map(Number);
       if (v.length < 1 || v.length % 2 === 0 || v.some((x) => !Number.isFinite(x))) throw new Error('Profil invalide : alternez longueur;angle;longueur… (ex. 40;90;80)');
       const L = [], A = [];
       v.forEach((x, i) => (i % 2 ? A : L).push(x));
       const e = p.e, Ri = p.Ri;
-      const sb = A.map((a) => (Ri + e) * Math.tan((Math.min(Math.abs(a), 179) * D2R) / 2));
+      if (A.some((a) => Math.abs(a) > 180)) throw new Error('Angle de pli : entre -180° et 180°');
+      if (!(e > 0) || !(Ri >= 0)) throw new Error('Épaisseur et rayon intérieur doivent être positifs');
+      const sb = A.map((a) => bendSetback(a, Ri, e));
       const straight = L.map((l, i) => l - (i > 0 ? sb[i - 1] : 0) - (i < A.length ? sb[i] : 0));
       if (straight.some((s) => s < -1e-6)) throw new Error('Aile trop courte pour ce rayon de pliage');
       const ba = A.map((a) => Math.abs(a) * D2R * (Ri + p.K * e));
@@ -205,6 +253,9 @@ export const SHEET = {
         ['Longueur développée', total], ['Largeur', p.W],
         ...A.map((a, i) => [`Pli ${i + 1} : ${a}° – longueur d'arc (BA)`, ba[i]]),
         ['Somme des cotes extérieures', L.reduce((a, b) => a + b, 0)],
+        ...(A.length ? [['Facteur K DIN 6935 pour Ri/e = ' + fmt2(p.Ri / p.e), fmt2(dinK(p.Ri, p.e)) + (Math.abs(dinK(p.Ri, p.e) - p.K) > 0.03 ? ` (saisi : ${fmt2(p.K)})` : '')],
+        ['Rayon intérieur conseillé', `Ri ≥ e = ${fmt2(p.e)} mm (acier doux)${p.Ri < p.e ? ' – ATTENTION : Ri < e, risque de criques' : ''}`],
+        ['Ouverture de Vé usuelle (≈ 8 × e)', `${fmt2(8 * p.e)} mm`]] : []),
       ];
       return { entities: ents, texts, info };
     },
@@ -230,17 +281,17 @@ export const SHEET = {
     label: 'Tronc de cône', icon: 'cone',
     params: [P('D1', 'Diamètre bas', 400), P('D2', 'Diamètre haut', 200), REF, E, P('H', 'Hauteur', 250), P('ex', 'Excentration (cône oblique)', 0, { min: -1e6 })],
     rulings(p, n = 144) {
-      const a = radii(p.D1, p.e, p.ref).rm, b = radii(p.D2, p.e, p.ref).rm;
-      const r = [];
+      const { a, b } = coneRadii(p);
+      const r = [], apex = b < 1e-9 ? V(p.ex, 0, p.H) : null; // cône complet : sommet unique
       for (let i = 0; i < n; i++) {
         const t = -Math.PI / 2 + (i / n) * Math.PI * 2;
-        r.push([V(a * Math.cos(t), a * Math.sin(t), 0), V(p.ex + b * Math.cos(t), b * Math.sin(t), p.H)]);
+        r.push([V(a * Math.cos(t), a * Math.sin(t), 0), apex || V(p.ex + b * Math.cos(t), b * Math.sin(t), p.H)]);
       }
       return r;
     },
     build(p) { return ruledSolid(this.rulings(p), p.e); },
     flat(p) {
-      const a = radii(p.D1, p.e, p.ref).rm, b = radii(p.D2, p.e, p.ref).rm;
+      const { a, b } = coneRadii(p);
       if (Math.abs(p.ex) < 1e-9 && Math.abs(a - b) > 1e-6) {
         // cône droit : secteur d'anneau exact (arcs)
         const g = Math.hypot(p.H, a - b);
@@ -256,7 +307,8 @@ export const SHEET = {
           { type: 'line', a: pt(L2, a0), b: pt(L1, a0) },
         ];
         if (L2 > 1e-6) ents.push({ type: 'arc', c: [0, 0], r: L2, a0, a1 });
-        return { ...normalizeFlat(ents), info: [['Rayon extérieur du développé', L1], ['Rayon intérieur du développé', L2], ['Angle du secteur (°)', th], ['Génératrice', g]] };
+        return { ...normalizeFlat(ents), info: [['Rayon extérieur du développé', L1], ['Rayon intérieur du développé', L2], ['Angle du secteur (°)', th],
+          ['Corde du secteur (traçage)', 2 * L1 * Math.sin((th * D2R) / 2)], ['Génératrice', g], ['Diamètres moyens (fibre neutre)', `Ø${fmt2(2 * a)} / Ø${fmt2(2 * b)} mm`]] };
       }
       const r = this.rulings(p);
       r.push(r[0]);
@@ -269,19 +321,39 @@ export const SHEET = {
   // ------------------------------------------------------------ coude segmenté
   elbow: {
     label: 'Coude segmenté', icon: 'elbow',
-    params: [P('D', 'Diamètre', 200), REF, E, P('R', 'Rayon de cintrage (axe)', 300), P('A', 'Angle total', 90, { unit: '°' }), { k: 'N', label: 'Nombre de segments', def: 4, min: 1, step: 1, unit: '' }],
+    params: [P('D', 'Diamètre', 200), REF, E, P('R', 'Rayon de cintrage (axe)', 300), P('A', 'Angle total', 90, { unit: '°' }),
+      { k: 'N', label: 'Nombre de segments (viroles)', def: 4, min: 1, step: 1, unit: '' }, ELBOW_ENDS],
+    help: 'Bouts droits : 2 demi-segments aux extrémités, coupées d\'équerre pour se raccorder à un tube droit (4 segments à 90° = 2 demis de 15° + 2 entiers de 30°). Segments entiers : tous identiques, extrémités coupées en biais.',
     build(p) { return elbowSolid(p, 72); },
     flat(p) {
       const { rm } = radii(p.D, p.e, p.ref);
-      const N = Math.max(1, Math.round(p.N)), g = ((p.A / N) * D2R) / 2;
-      const n = 144, top = [], bot = [];
-      for (let i = 0; i <= n; i++) {
-        const f = (i / n) * Math.PI * 2;
-        const t = (p.R + rm * Math.cos(f)) * Math.tan(g);
-        top.push([rm * f, t]); bot.push([rm * f, -t]);
+      const { N, half, al } = elbowPieces(p), g = al / 2;
+      const n = 144;
+      const piece = (hTop, hBot, x0) => {
+        const top = [], bot = [];
+        for (let i = 0; i <= n; i++) {
+          const f = (i / n) * Math.PI * 2, c = p.R + rm * Math.cos(f);
+          top.push([x0 + rm * f, c * hTop]); bot.push([x0 + rm * f, -c * hBot]);
+        }
+        return { type: 'poly', pts: dedupePts([...bot, ...top.reverse()]), closed: true };
+      };
+      const t = Math.tan(g), L = 2 * Math.PI * rm, ents = [], texts = [];
+      const full = N - (half ? 2 : 0);
+      if (full > 0) { ents.push(piece(t, t, 0)); texts.push({ p: [0, -(p.R + rm) * t - 12], h: 6, txt: `SEGMENT ENTIER x${full}` }); }
+      if (half) {
+        const x0 = full > 0 ? L + 40 : 0;
+        ents.push(piece(t, 0, x0));
+        texts.push({ p: [x0, -12], h: 6, txt: 'DEMI-SEGMENT x2 (bout droit en bas)' });
       }
-      const pts = dedupePts([...bot, ...top.reverse()]);
-      return { ...normalizeFlat([{ type: 'poly', pts, closed: true }]), info: [['Nombre de segments identiques à découper', N], ['Longueur développée (π × Dm)', 2 * Math.PI * rm], ['Génératrice extrados', 2 * (p.R + rm) * Math.tan(g)], ['Génératrice intrados', 2 * (p.R - rm) * Math.tan(g)]] };
+      const info = [
+        ['Découpe', half ? `${full > 0 ? full + ' segment(s) entier(s) + ' : ''}2 demi-segments` : `${N} segments identiques`],
+        ['Angle de coupe entre segments (°)', (al / D2R)],
+        ['Longueur développée (π × Dm)', L],
+        ['Génératrice extrados (segment entier)', 2 * (p.R + rm) * t], ['Génératrice intrados (segment entier)', 2 * (p.R - rm) * t],
+        ['Nombre de soudures circulaires (entre segments)', N - 1],
+        ['Surface de tôle, tous segments', `${fmt2((2 * Math.PI * rm * 2 * p.R * t * (half ? N - 1 : N)) / 1e6)} m² (fibre neutre)`],
+      ];
+      return { ...normalizeFlat(ents, texts), info };
     },
   },
 
@@ -289,26 +361,36 @@ export const SHEET = {
   branch: {
     label: 'Piquage', icon: 'branch',
     params: [P('Dp', 'Ø tube principal', 300), P('Lp', 'Longueur tube principal', 600), P('d', 'Ø piquage', 150), REF, E,
-      P('H', 'Hauteur piquage / axe principal', 300), P('ex', 'Excentration', 0, { min: -1e6 })],
+      P('H', 'Hauteur piquage / axe principal', 300), P('ex', 'Excentration', 0, { min: -1e6 }), P('al', 'Angle piquage / tube principal', 90, { unit: '°', min: 10 })],
+    help: 'Piquage posé sur le tube principal (coupe sur le Ø extérieur du tube principal, trou au Ø intérieur du piquage). Angle 90° = piquage d\'équerre ; H = hauteur du centre de l\'extrémité du piquage au-dessus de l\'axe principal.',
     dims(p) {
       const M = radii(p.Dp, p.e, p.ref), b = radii(p.d, p.e, p.ref);
+      const al = (p.al ?? 90) * D2R;
+      if (!(al >= 10 * D2R && al <= 170 * D2R)) throw new Error('Angle du piquage : entre 10° et 170°');
       if (Math.abs(p.ex) + b.ro > M.ro + 1e-6) throw new Error('Le piquage déborde du tube principal (diamètre + excentration trop grands)');
-      if (p.H <= M.ro) throw new Error('La hauteur du piquage doit dépasser le rayon du tube principal');
-      return { M, b };
+      const sa = Math.sin(al), ca = Math.cos(al);
+      if (p.H <= M.ro + b.ro * Math.abs(ca) + 1e-6) throw new Error('La hauteur du piquage doit dépasser le dessus du tube principal');
+      // repère du piquage : axe d, normales n1 (dans le plan XZ) et Y ; origine sur l'axe principal, décalée de ex en Y
+      const d = V(-ca, 0, sa), n1 = V(sa, 0, ca), Y = V(0, 1, 0), O = V(0, p.ex, 0);
+      const S = p.H / sa; // abscisse de l'extrémité du piquage le long de son axe
+      // abscisse sur l'axe du piquage où la génératrice (rayon rho, angle f) coupe le Ø extérieur du tube principal
+      const sCut = (rho, f) => {
+        const y = p.ex + rho * Math.sin(f);
+        return (Math.sqrt(Math.max(0, M.ro * M.ro - y * y)) - rho * Math.cos(f) * ca) / sa;
+      };
+      const at = (rho, f, s) => O.clone().addScaledVector(d, s).addScaledVector(n1, rho * Math.cos(f)).addScaledVector(Y, rho * Math.sin(f));
+      return { M, b, sa, ca, d, n1, Y, O, S, sCut, at };
     },
     build(p) {
-      const { M, b } = this.dims(p);
+      const { M, b, S, sCut, at, n1, Y, d, O } = this.dims(p);
       const n = 96, rings = [[], [], [], []];
       for (let i = 0; i < n; i++) {
         const f = (i / n) * Math.PI * 2;
-        for (const [k, rho, top] of [[0, b.ro, false], [1, b.ro, true], [2, b.ri, true], [3, b.ri, false]]) {
-          const x = rho * Math.cos(f), y = p.ex + rho * Math.sin(f);
-          rings[k].push(V(x, y, top ? p.H : Math.sqrt(Math.max(0, M.ro * M.ro - y * y))));
-        }
+        for (const [k, rho, top] of [[0, b.ro, false], [1, b.ro, true], [2, b.ri, true], [3, b.ri, false]]) rings[k].push(at(rho, f, top ? S : sCut(rho, f)));
       }
       const br = ringsSolid(rings);
       const main = clean(prism(makeShape(circlePts(M.ro, 96), [circlePts(M.ri, 96)]), p.Lp).translate(0, 0, -p.Lp / 2).rotateY(Math.PI / 2));
-      const tool = clean(prism(makeShape(circlePts(b.ri, 64, 0, p.ex)), M.ro + 10));
+      const tool = clean(prism(makeShape(circlePts(b.ri, 64)), S).applyMatrix4(new THREE.Matrix4().makeBasis(n1, Y, d).setPosition(O)));
       let g = main;
       try {
         const ev = new Evaluator(); ev.attributes = ['position', 'normal']; ev.useGroups = false;
@@ -319,30 +401,31 @@ export const SHEET = {
       return merge([g, br]);
     },
     flat(p) {
-      const { M, b } = this.dims(p);
+      const { M, b, S, sCut, ca, sa } = this.dims(p);
       const n = 144, cut = [];
       for (let i = 0; i <= n; i++) {
-        const f = (i / n) * Math.PI * 2, y = p.ex + b.rm * Math.sin(f);
-        cut.push([b.rm * f, Math.sqrt(Math.max(0, M.ro * M.ro - y * y))]);
+        const f = (i / n) * Math.PI * 2;
+        cut.push([b.rm * f, sCut(b.rm, f)]);
       }
       const Lb = 2 * Math.PI * b.rm;
-      const branchPts = dedupePts([...cut, [Lb, p.H], [0, p.H]]);
-      const minY = Math.min(...cut.map((q) => q[1]));
-      const brEnt = { type: 'poly', pts: branchPts.map((q) => [q[0], q[1] - minY]), closed: true };
-      // tube principal développé avec le trou
+      const minS = Math.min(...cut.map((q) => q[1])), maxS = Math.max(...cut.map((q) => q[1]));
+      const brEnt = { type: 'poly', pts: dedupePts([...cut, [Lb, S], [0, S]]).map((q) => [q[0], q[1] - minS]), closed: true };
+      // tube principal développé (fibre neutre) avec le trou au Ø intérieur du piquage
       const W = 2 * Math.PI * M.rm, ox = Lb + 40;
       const hole = [];
       for (let i = 0; i < n; i++) {
-        const f = (i / n) * Math.PI * 2;
-        const x = b.ri * Math.cos(f), y = p.ex + b.ri * Math.sin(f);
+        const f = (i / n) * Math.PI * 2, y = p.ex + b.ri * Math.sin(f);
+        const x = -sCut(b.ri, f) * ca + b.ri * Math.cos(f) * sa;
         hole.push([ox + p.Lp / 2 + x, W / 2 + M.rm * Math.asin(Math.max(-1, Math.min(1, y / M.ro)))]);
       }
+      if (hole.some((q) => q[0] < ox || q[0] > ox + p.Lp)) throw new Error('Le trou du piquage dépasse la longueur du tube principal');
       const ents = [brEnt,
         { type: 'poly', pts: [[ox, 0], [ox + p.Lp, 0], [ox + p.Lp, W], [ox, W]], closed: true },
         { type: 'poly', pts: hole, closed: true },
         { type: 'line', a: [ox, W / 2], b: [ox + p.Lp, W / 2], construction: true, layer: 'AXE' }];
-      const texts = [{ p: [0, -12], h: 6, txt: 'PIQUAGE' }, { p: [ox, -12], h: 6, txt: 'TUBE PRINCIPAL (axe du piquage en pointillé)' }];
-      return { entities: ents, texts, info: [['Piquage : longueur développée', Lb], ['Piquage : hauteur maxi', p.H - minY], ['Tube principal : développé', W], ['Tube principal : longueur', p.Lp]] };
+      const texts = [{ p: [0, -12], h: 6, txt: 'PIQUAGE' }, { p: [ox, -12], h: 6, txt: 'TUBE PRINCIPAL (génératrice du dessus en pointillé)' }];
+      return { entities: ents, texts, info: [['Piquage : longueur développée (π × Dm)', Lb], ['Piquage : génératrice la plus longue', S - minS], ['Piquage : génératrice la plus courte', S - maxS],
+        ['Tube principal : développé (π × Dm)', W], ['Tube principal : longueur', p.Lp]] };
     },
   },
 
@@ -395,21 +478,39 @@ export const SHEET = {
   },
 };
 
+/** Découpage du coude : N viroles, avec ou sans demi-segments d'extrémité ; al = angle d'un segment entier */
+function elbowPieces(p) {
+  const half = p.ends !== 'Segments entiers';
+  let N = Math.max(1, Math.round(p.N));
+  if (half && N < 2) N = 2;
+  if (!(p.A > 0 && p.A <= 360)) throw new Error('Angle total du coude : entre 0 et 360°');
+  const al = (p.A / (half ? N - 1 : N)) * D2R;
+  if (al >= Math.PI * 0.999) throw new Error('Angle par segment trop grand : augmentez le nombre de segments');
+  // pièces : [angle où l'axe du segment est tangent au cercle de cintrage, plan de coupe début, plan de coupe fin]
+  const pcs = [];
+  if (half) {
+    pcs.push([0, 0, al / 2]);
+    for (let k = 0; k < N - 2; k++) pcs.push([al / 2 + (k + 0.5) * al, al / 2 + k * al, al / 2 + (k + 1) * al]);
+    pcs.push([p.A * D2R, p.A * D2R - al / 2, p.A * D2R]);
+  } else for (let k = 0; k < N; k++) pcs.push([(k + 0.5) * al, k * al, (k + 1) * al]);
+  return { N, half, al, pcs };
+}
+
 /** Coude segmenté (ou lisse si N grand) : axe dans le plan XY, centre de cintrage à l'origine */
 export function elbowSolid(p, n = 72) {
   const { ro, ri } = radii(p.D, p.e, p.ref);
   if (p.R <= ro) throw new Error('Le rayon de cintrage doit être supérieur au rayon du tube');
-  const N = Math.max(1, Math.round(p.N)), al = (p.A / N) * D2R, g = al / 2;
+  const { pcs } = elbowPieces(p);
   const parts = [];
-  for (let k = 0; k < N; k++) {
-    const th = (k + 0.5) * al;
+  for (const [th, c0, c1] of pcs) {
     const Mx = p.R * Math.cos(th), My = p.R * Math.sin(th);
     const T = V(-Math.sin(th), Math.cos(th), 0), Nr = V(Math.cos(th), Math.sin(th), 0), Z = V(0, 0, 1);
+    const t0 = Math.tan(c0 - th), t1 = Math.tan(c1 - th);
     const rings = [[], [], [], []];
     for (let i = 0; i < n; i++) {
       const f = (i / n) * Math.PI * 2;
-      for (const [idx, rho, sgn] of [[0, ro, -1], [1, ro, 1], [2, ri, 1], [3, ri, -1]]) {
-        const t = sgn * (p.R + rho * Math.cos(f)) * Math.tan(g);
+      for (const [idx, rho, tt] of [[0, ro, t0], [1, ro, t1], [2, ri, t1], [3, ri, t0]]) {
+        const t = (p.R + rho * Math.cos(f)) * tt;
         rings[idx].push(V(Mx, My, 0).addScaledVector(Nr, rho * Math.cos(f)).addScaledVector(Z, rho * Math.sin(f)).addScaledVector(T, t));
       }
     }
@@ -421,9 +522,16 @@ export function elbowSolid(p, n = 72) {
 
 export const SHEET_DEFAULTS = (kind) => ({ kind, ...Object.fromEntries(SHEET[kind].params.map((q) => [q.k, q.def])) });
 
+/** Anciens documents : le coude sans « ends » était en segments entiers (géométrie conservée) */
+function migrate(p) {
+  if (p.kind === 'elbow' && p.ends == null) p.ends = 'Segments entiers';
+  return p;
+}
+
 export function buildSheet(p) {
   const def = SHEET[p.kind];
   if (!def) return null;
+  migrate(p);
   return clean(def.build(p));
 }
 
@@ -443,6 +551,7 @@ export function sheetLabel(p) {
 
 /** Développé : { entities (format esquisse), texts, info, area } */
 export function sheetFlat(p) {
+  migrate(p);
   const f = SHEET[p.kind].flat(p);
   return f;
 }
