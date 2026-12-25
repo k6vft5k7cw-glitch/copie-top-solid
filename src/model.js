@@ -4,7 +4,7 @@ import { Brush, Evaluator, ADDITION, SUBTRACTION, INTERSECTION } from 'three-bvh
 import { BASIC, buildHole, buildWeld, clean, prism, prismEdges, lathe, DEG } from './shapes.js';
 import { buildPart, partLabel } from './library.js';
 import { buildSheet, sheetLabel } from './sheet.js';
-import { sketchShapes, revolveProfiles } from './sketch.js';
+import { sketchShapes, revolveProfiles, findLoops, selfIntersects } from './sketch.js';
 import { merge, creased } from './shapes.js';
 
 export const MATERIALS = {
@@ -164,6 +164,7 @@ export class Model {
         if (!sk) return null;
         const shapes = sketchShapes(sk.params.entities);
         if (!shapes.length) throw new Error('Aucun contour fermé dans l\'esquisse');
+        if (findLoops(sk.params.entities).some(selfIntersects)) throw new Error('Un contour de l\'esquisse se recoupe lui-même');
         const h = Math.max(0.01, p.h);
         const g = prismEdges(shapes, h, p.edge, p.er);
         if (p.dir === 'Inverse') g.translate(0, 0, -h);
@@ -177,7 +178,26 @@ export class Model {
         if (!profs.length) throw new Error('Aucun contour fermé dans l\'esquisse');
         // révolution autour de l'axe Y de l'esquisse
         const phi = Math.max(1, Math.min(360, p.angle)) * DEG;
-        const g = merge(profs.map((prof) => creased(new THREE.LatheGeometry(prof.map((q) => new THREE.Vector2(q[0], q[1])), 96, 0, phi))));
+        const lathe = (prof) => creased(new THREE.LatheGeometry(prof.map((q) => new THREE.Vector2(q[0], q[1])), 96, 0, phi));
+        // un trou du profil donne une cavité fermée (surface orientée vers l'intérieur)
+        const parts = profs.flatMap((prof) => [prof.outer, ...prof.holes].map(lathe));
+        if (phi < 2 * Math.PI - 1e-6) {
+          // révolution partielle : faces planes de début et de fin pour un solide fermé
+          for (const prof of profs) {
+            const shape = new THREE.Shape(prof.outer.slice(0, -1).map((q) => new THREE.Vector2(q[0], q[1])));
+            for (const h of prof.holes) shape.holes.push(new THREE.Path(h.slice(0, -1).map((q) => new THREE.Vector2(q[0], q[1]))));
+            for (const [ang, flip] of [[0, false], [phi, true]]) {
+              const cap = new THREE.ShapeGeometry(shape, 24).toNonIndexed();
+              const pos = cap.getAttribute('position');
+              for (let i = 0; i < pos.count; i++) { const u = pos.getX(i), v = pos.getY(i); pos.setXYZ(i, u * Math.sin(ang), v, u * Math.cos(ang)); }
+              if (flip) for (let i = 0; i < pos.count; i += 3) { const x = pos.getX(i + 1), y = pos.getY(i + 1), z = pos.getZ(i + 1); pos.setXYZ(i + 1, pos.getX(i + 2), pos.getY(i + 2), pos.getZ(i + 2)); pos.setXYZ(i + 2, x, y, z); }
+              cap.deleteAttribute('normal'); cap.deleteAttribute('uv');
+              cap.computeVertexNormals();
+              parts.push(cap);
+            }
+          }
+        }
+        const g = merge(parts);
         return clean(g);
       }
     }
